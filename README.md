@@ -4,21 +4,19 @@
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-green.svg)](https://www.python.org/downloads/)
 [![HarmonyOS](https://img.shields.io/badge/HarmonyOS-NEXT%20%2F%206.0-red.svg)](https://developer.huawei.com/consumer/cn/harmonyos/)
 [![OpenHarmony](https://img.shields.io/badge/Protocol-OpenHarmony%20HDC-orange.svg)](https://gitee.com/openharmony)
-[![Release: v3.3.0](https://img.shields.io/badge/Release-v3.3.0-brightgreen)](https://github.com/encauporce/HDC-Claw/releases/tag/v3.3.0)
+[![Release: v4.0.0](https://img.shields.io/badge/Release-v4.0.0-brightgreen)](https://github.com/encauporce/HDC-Claw/releases/tag/v4.0.0)
 
 **Pure-Python HarmonyOS NEXT / 6.0 HDC Wireless Protocol Client & AI Agent Automation Toolkit.**
 
-📦 **Download / changelog: [Releases](https://github.com/encauporce/HDC-Claw/releases)** — latest is [`v3.3.0`](https://github.com/encauporce/HDC-Claw/releases/tag/v3.3.0), matching `hdc-claw --version`.
+📦 **Download / changelog: [Releases](https://github.com/encauporce/HDC-Claw/releases)** — latest is [`v4.0.0`](https://github.com/encauporce/HDC-Claw/releases/tag/v4.0.0), matching `hdc-claw --version`.
 
-Zero external binaries. Zero DevEco Studio / SDK requirements. Native RSA-3072 handshake, persistent keep-alive daemon (<15ms latency), kernel-level `/bin/uinput` touch/key fast-path, closed-loop UI diff feedback, and Taobao-resilient zero-inertia visual long-screenshots.
+Zero external binaries. Zero DevEco Studio / SDK requirements. Native RSA-3072 handshake, persistent keep-alive daemon (<15ms latency), kernel-level `/bin/uinput` touch/key fast-path, single-hop Compact Stdout feedback, dual `fast|hd` VLM image presets, and Taobao-resilient zero-inertia visual long-screenshots.
 
-### 🆕 What's new in v3.3
+### 🆕 What's new in v4.0
 
-- **Richer closed-loop feedback**: `-F both` (UI diff + screenshot in one on-device pipeline), `-F auto` (UI when the tree is readable, screenshot on canvas-only pages), `-F crop` (matched element crop), and `--annotate` (element boxes + IDs drawn on the image).
-- **Device temp hygiene**: temp images/UI dumps under `/data/local/tmp` are deleted after capture; `--keep-device-temp` retains them and `clean-temp` sweeps leftovers.
-- **Live daemon console**: a `TIME | ID | DUR | GAP | CMD` timing table with `SLOW`/`ERR` markers and optional per-op detail, mirrored to `~/.gemini/hdc_daemon.log`.
-- **Zero-config outputs**: `--output` is optional; JSON/screenshot/manifest default to `~/.gemini/` and `config --output-dir` changes the default directory once.
-- **Correct power modes**: `keep-awake` uses `power-shell wakeup` + `timeout -o` (not performance mode 602); `performance` is opt-in and `normal` restores both mode 600 and the default timeout.
+- **Single-Hop Compact Stdout**: `tap`, `input-text`, `launch`, `batch`, `ui`, `long-screen`, and `screen` now print a `<=15`-line high-signal summary directly to `stdout` (added/interactive element pills `[id|type|text|center]`, `scene_changed`, `screenshot_path`), cutting out redundant `read_file` turns while still writing full JSON to disk (`--quiet-stdout` / `-q` to opt out).
+- **Dual VLM Screenshot Presets (`--preset fast|hd`)**: `fast` (`720px`, progressive JPEG `q=58`, `~25–45KB`) is now the default for action feedback (`-F screen/both/auto`) and snapshots; `hd` (`1000px`, `q=68`) remains the default for `long-screen` dense reading.
+- **Brain–Cerebellum–Hand 3-Layer Handoff Protocol**: Refined `SKILL.md` with an inline 16-line cheat-sheet (zero `read_file(SKILL.md)` cold start), a 5-part rolling context prompt structure (`Skills → Goal → Completed Stages → Notes → Current Stage`), and a triple exit rule (goal reached / ~8–10 steps / 2 consecutive failures).
 
 [中文文档](#中文文档) | [English Documentation](#english-documentation)
 
@@ -69,13 +67,13 @@ pip install -e .
 Or install a pinned release archive instead of the moving `main` branch:
 
 ```bash
-pip install https://github.com/encauporce/HDC-Claw/archive/refs/tags/v3.3.0.tar.gz
+pip install https://github.com/encauporce/HDC-Claw/archive/refs/tags/v4.0.0.tar.gz
 ```
 
 Requires **Python 3.9+**, `cryptography`, and `Pillow`. Verify with:
 
 ```bash
-hdc-claw --version   # -> hdc-claw 3.3.0
+hdc-claw --version   # -> hdc-claw 4.0.0
 ```
 
 ---
@@ -241,28 +239,24 @@ sess.close()
 
 ---
 
-### 🆕 v3.3 更新
+### 🆕 v4.0 更新
 
-- **闭环反馈扩展**：`-F both`（UI diff + 截图，一条设备端管道）、`-F auto`（有可读文本回 UI，画布页回截图）、`-F crop`（只裁匹配元素）、`--annotate`（截图上画元素框和 ID）。
-- **设备临时文件清理**：`/data/local/tmp` 下的临时图和 UI dump 默认在采集后删除；`--keep-device-temp` 保留，`clean-temp` 扫尾。
-- **daemon 实时控制台**：`TIME | ID | DUR | GAP | CMD` 计时表，`SLOW`/`ERR` 标记，`--verbose` 显示每步操作细节，日志镜像到 `~/.gemini/hdc_daemon.log`。
-- **输出零配置**：所有 `--output` 可选，默认 `~/.gemini/hdc_last_output.json` / `hdc_last_screen.jpg` / `hdc_last_long.json`；`config --output-dir` 一次改默认目录。
-- **电源模式修正**：`keep-awake` = `power-shell wakeup` + `timeout -o`，不再误开 602 性能模式；`performance` 改为显式开启，`normal` 恢复 600 + 默认超时。
-
----
+- **单跳紧凑回显（Compact Stdout）**：`tap`、`input-text`、`launch`、`batch`、`ui`、`long-screen`、`screen` 等指令默认在终端直接吐出 `<=15` 行高信噪比摘要（变更状态、Top-8 控件标签与坐标、截图路径），让小脑无需再补一轮 `read_file`，整体 Turn 数近乎减半（完整 JSON 仍落盘备用，可用 `--quiet-stdout` / `-q` 关闭内联回显）。
+- **视觉双档预设（`--preset fast|hd`）**：常规反馈与截屏默认走 `fast`（`720px`, Progressive JPEG `q=58`, `~25–45KB`），压低视觉 Token 消耗；长图阅读与小字识别可使用 `hd`（`1000px`, `q=68`）。
+- **大脑–小脑–手三层接力规约**：在 `SKILL.md` 中确立「5 段式滚动上下文模板（内联固定速查卡 → 大目标 → 已完成阶段目标 → 笔记 → 本棒阶段目标）」以及三重止损退场规则（完成 / 8~10 步 / 连续失败 2 次）。
 
 ### 📦 安装与发布版
 
 ```bash
 pip install -e .                                            # 跟踪 main
-pip install https://github.com/encauporce/HDC-Claw/archive/refs/tags/v3.3.0.tar.gz   # 锁定发布版
+pip install https://github.com/encauporce/HDC-Claw/archive/refs/tags/v4.0.0.tar.gz   # 锁定发布版
 ```
 
-发布记录与打包下载见 [Releases](https://github.com/encauporce/HDC-Claw/releases)，最新为 [`v3.3.0`](https://github.com/encauporce/HDC-Claw/releases/tag/v3.3.0)。开箱即用的 Agent Skill 规范在 [`skills/harmonyos-hdc/SKILL.md`](skills/harmonyos-hdc/SKILL.md)，`examples/` 下有两条可直接跑的最小脚本。
+发布记录与打包下载见 [Releases](https://github.com/encauporce/HDC-Claw/releases)，最新为 [`v4.0.0`](https://github.com/encauporce/HDC-Claw/releases/tag/v4.0.0)。开箱即用的 Agent Skill 规范在 [`skills/harmonyos-hdc/SKILL.md`](skills/harmonyos-hdc/SKILL.md)，`examples/` 下有两条可直接跑的最小脚本。
 
 ### 📖 子命令总表
 
-17 个子命令（`connect` `daemon` `shell` `dump-ui` `tap` `input-text` `batch` `launch` `push` `pull` `install` `screen` `long-screen` `ui` `clean-temp` `config` `deliver-file`）与共享参数（`-F` `-W` `--scan` `--no-daemon` `--annotate` `--wait-change` `--keep-device-temp`）的逐项说明，见上文 [Subcommand reference](#-subcommand-reference)。
+17 个子命令（`connect` `daemon` `shell` `dump-ui` `tap` `input-text` `batch` `launch` `push` `pull` `install` `screen` `long-screen` `ui` `clean-temp` `config` `deliver-file`）与共享参数（`-F` `-W` `--preset` `--quiet-stdout` `--scan` `--no-daemon` `--annotate` `--wait-change` `--keep-device-temp`）的逐项说明，见上文 [Subcommand reference](#-subcommand-reference)。
 
 ### 🔌 设备端准备
 
@@ -281,11 +275,12 @@ pip install https://github.com/encauporce/HDC-Claw/archive/refs/tags/v3.3.0.tar.
 
 ---
 
-### 🧠 大脑-小脑（Brain–Cerebellum）分层架构建议
+### 🧠 大脑–小脑–手（Brain–Cerebellum–Hand）三层架构建议
 
-在构建 AI Agent 时，UI 自动化频繁生成的 Dump 树与截图容易迅速占满上下文。HDC-Claw 原生推荐**大脑-小脑策略**：
-- **主 Agent（大脑 / Brain）**：负责全局业务目标规划，单步或简短操作（$\le 2$ 步）可直接调用。
-- **子 Agent（小脑 / Cerebellum）**：当遇到多步操作、表单填写或长页面理解时，派发独立的子 Agent 执行 `hdc-claw` 闭环循环，在子上下文中逐片读取 `_slice_01.jpg`, `_slice_02.jpg`，最终仅向主 Agent 汇报精简结构化结论与最终确认截图。
+在构建 AI Agent 时，UI 自动化频繁生成的 Dump 树与截图容易迅速占满上下文。HDC-Claw v4.0 确立清晰的三层分工：
+- **大脑（主 Agent）**：全局规划与唯一状态编辑者，负责按「内联操作卡 → 大目标 → 已完成阶段目标 → 笔记 → 阶段目标」5 段模板下发任务、核验并裁剪过时笔记。
+- **小脑（子 Agent，`flash`）**：单棒 **8~10 步** 或 **连续失败 2 次即止损** 的运动闭环执行者，吸收所有中间截图与噪音，只按 4 段精简汇报交接。
+- **手（`HDC-Claw`）**：纯确定性物理工具层，通过 `Compact Stdout` 单跳回显与 `--preset fast|hd` 把高频感官信号直接喂给小脑。
 
 内置开箱即用的 Agent Skill 规范已收录于 [`skills/harmonyos-hdc/SKILL.md`](skills/harmonyos-hdc/SKILL.md)。
 

@@ -20,6 +20,8 @@ DEFAULT_LONG_NAME = "hdc_last_long.json"
 
 # Set by cli.main() so every JSON carries its originating subcommand.
 CURRENT_SUBCOMMAND = ""
+# Set by cli.main(): suppress compact stdout summary when True.
+QUIET_STDOUT = False
 # Set by cli.main(): identifies this CLI invocation in daemon telemetry.
 CLIENT_META: dict = {}
 
@@ -71,7 +73,11 @@ def write_json_output(
     out_path = resolve_output_path(path, default_name)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"Success! Output written to: {out_path}")
+    if QUIET_STDOUT:
+        print(f"Success! Output written to: {out_path}")
+    else:
+        from .ui import format_compact_stdout
+        print(format_compact_stdout(CURRENT_SUBCOMMAND, payload, out_path))
 
 
 def fmt_ms(ms: float) -> str:

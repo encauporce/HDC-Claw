@@ -692,6 +692,44 @@ def cleanup_device_temp(sess: Any, include_b64: bool = False):
         pass
 
 
+def _finalize_feedback_image(
+    fb: dict,
+    jpeg_bytes: bytes,
+    after_elements: list[dict],
+    annotate: bool = False,
+    preset: str = "fast",
+):
+    """Compress, optionally annotate, save a feedback screenshot, and attach metadata."""
+    from .vision import compress_image_bytes, resolve_vlm_preset
+
+    if not jpeg_bytes:
+        fb["screenshot_error"] = "snapshot_display returned no JPEG"
+        return
+    native_wh = _image_size(jpeg_bytes)
+    max_w, quality = resolve_vlm_preset(preset)
+    comp_bytes, img_w, img_h, raw_len = compress_image_bytes(
+        jpeg_bytes, quality=quality, max_width=max_w, fmt="JPEG"
+    )
+    annotated = False
+    if annotate:
+        comp_bytes, annotated = _annotate_screenshot_bytes(
+            comp_bytes, after_elements, native_wh
+        )
+    snap_path = _save_feedback_image(comp_bytes)
+    fb.update(
+        _screenshot_meta(
+            snap_path,
+            comp_bytes,
+            img_w,
+            img_h,
+            raw_len,
+            native_wh=native_wh,
+            preset=preset,
+        )
+    )
+    fb["annotated"] = annotated
+
+
 def execute_action_with_feedback(
     sess: Any,
     action_shell_cmd: str,
@@ -703,6 +741,7 @@ def execute_action_with_feedback(
     annotate: bool = False,
     crop_target: dict | None = None,
     keep_device_temp: bool = False,
+    preset: str = "fast",
 ) -> tuple[str, dict | None]:
     """
     Executes `action_shell_cmd` on the tablet and captures closed-loop feedback.
@@ -712,8 +751,6 @@ def execute_action_with_feedback(
     `auto`, `crop`) additionally run `snapshot_display`; `annotate` draws element IDs on
     the image and `crop` returns only the matched element's region.
     """
-    from .vision import compress_image_bytes
-
     if not feedback_mode or feedback_mode == "none":
         invalidate_ui_cache()
         out = sess.run_shell(action_shell_cmd, timeout=10.0)
@@ -785,25 +822,7 @@ def execute_action_with_feedback(
                 "after_scene": {},
                 "after_element_count": 0,
             }
-        if jpeg_bytes:
-            native_wh = _image_size(jpeg_bytes)
-            comp_bytes, img_w, img_h, raw_len = compress_image_bytes(
-                jpeg_bytes, quality=68, max_width=1000, fmt="JPEG"
-            )
-            annotated = False
-            if annotate:
-                comp_bytes, annotated = _annotate_screenshot_bytes(
-                    comp_bytes, after_elements, native_wh
-                )
-            snap_path = _save_feedback_image(comp_bytes)
-            fb.update(
-                _screenshot_meta(
-                    snap_path, comp_bytes, img_w, img_h, raw_len, native_wh=native_wh
-                )
-            )
-            fb["annotated"] = annotated
-        else:
-            fb["screenshot_error"] = "snapshot_display returned no JPEG"
+        _finalize_feedback_image(fb, jpeg_bytes, after_elements, annotate=annotate, preset=preset)
         return "", fb
 
     if feedback_mode == "auto":
@@ -831,25 +850,7 @@ def execute_action_with_feedback(
             "after_scene": after_scene,
             "after_element_count": len(after_elements),
         }
-        if raw_bytes:
-            native_wh = _image_size(raw_bytes)
-            comp_bytes, img_w, img_h, raw_len = compress_image_bytes(
-                raw_bytes, quality=68, max_width=1000, fmt="JPEG"
-            )
-            annotated = False
-            if annotate:
-                comp_bytes, annotated = _annotate_screenshot_bytes(
-                    comp_bytes, after_elements, native_wh
-                )
-            snap_path = _save_feedback_image(comp_bytes)
-            fb.update(
-                _screenshot_meta(
-                    snap_path, comp_bytes, img_w, img_h, raw_len, native_wh=native_wh
-                )
-            )
-            fb["annotated"] = annotated
-        else:
-            fb["screenshot_error"] = "snapshot_display returned no JPEG"
+        _finalize_feedback_image(fb, raw_bytes, after_elements, annotate=annotate, preset=preset)
         return "", fb
 
     if feedback_mode == "crop":
@@ -876,8 +877,8 @@ def execute_action_with_feedback(
 
     if feedback_mode == "screen":
         invalidate_ui_cache()
-        after_scene: dict = {}
-        after_elements: list[dict] = []
+        after_scene = {}
+        after_elements = []
         if annotate:
             jpeg_bytes, tree = _capture_screen_and_tree(
                 sess, action_shell_cmd, wait_after, keep_device_temp
@@ -894,28 +895,121 @@ def execute_action_with_feedback(
             "after_scene": after_scene,
             "after_element_count": len(after_elements),
         }
-        if jpeg_bytes:
-            native_wh = _image_size(jpeg_bytes)
-            comp_bytes, img_w, img_h, raw_len = compress_image_bytes(
-                jpeg_bytes, quality=68, max_width=1000, fmt="JPEG"
-            )
-            annotated = False
-            if annotate:
-                comp_bytes, annotated = _annotate_screenshot_bytes(
-                    comp_bytes, after_elements, native_wh
-                )
-            snap_path = _save_feedback_image(comp_bytes)
-            fb.update(
-                _screenshot_meta(
-                    snap_path, comp_bytes, img_w, img_h, raw_len, native_wh=native_wh
-                )
-            )
-            fb["annotated"] = annotated
-        else:
-            fb["screenshot_error"] = "snapshot_display returned no JPEG"
+        _finalize_feedback_image(fb, jpeg_bytes, after_elements, annotate=annotate, preset=preset)
         return "", fb
 
     raise ValueError(f"Unsupported feedback mode: {feedback_mode}")
+
+
+def _fmt_el_pill(el: dict) -> str:
+    txt = (el.get("text") or el.get("label") or el.get("description") or el.get("key") or "").replace("\n", " ").strip()
+    if len(txt) > 28:
+        txt = txt[:25] + "..."
+    c = el.get("center")
+    c_str = f"{c[0]},{c[1]}" if isinstance(c, (list, tuple)) and len(c) == 2 else "?"
+    el_id = el.get("id", "-")
+    el_t = el.get("type", "?")
+    return f"[{el_id}|{el_t}|{txt}|{c_str}]"
+
+
+def _scene_flags(scene: dict | None) -> str:
+    if not scene:
+        return ""
+    flags = []
+    if scene.get("has_system_dialog"):
+        flags.append("DIALOG")
+    if scene.get("has_sheet"):
+        flags.append("SHEET")
+    if scene.get("keyboard_visible"):
+        flags.append("KEYBOARD")
+    return f" flags={','.join(flags)}" if flags else ""
+
+
+def format_compact_stdout(subcommand: str, payload: dict, out_path: Path) -> str:
+    """
+    Build a <=15-line high-signal stdout summary so Cerebellum subagents get action results
+    and UI/screenshot feedback in 1 hop without an extra `read_file` round-trip.
+    """
+    sub = subcommand or payload.get("subcommand", "hdc")
+    ms = payload.get("elapsed_ms")
+    ms_str = f" | {ms}ms" if ms is not None else ""
+    cache_str = f" | cache={payload['locator_used_cache']}" if "locator_used_cache" in payload else ""
+    lines = [f"[OK] {sub}{ms_str}{cache_str} -> {out_path}"]
+
+    if sub == "tap":
+        me = payload.get("matched_element") or {}
+        lbl = me.get("text") or me.get("label") or me.get("key") or ""
+        lbl_str = f' target="{lbl[:24]}"' if lbl else ""
+        lines.append(f"action: {payload.get('action')} {payload.get('tapped_coords')}{lbl_str}")
+    elif sub == "input-text":
+        txt = str(payload.get("text", ""))[:24]
+        lines.append(f'input: "{txt}" @ {payload.get("coords")} submit={payload.get("submitted")}')
+    elif sub == "launch":
+        if "bundle_count" in payload:
+            lines.append(f"apps: {payload['bundle_count']} bundles (see JSON)")
+        else:
+            lines.append(f"launched: {payload.get('bundle')}/{payload.get('ability')}")
+    elif sub == "batch":
+        lines.append(f"batch: {payload.get('step_count', 0)} steps OK")
+    elif sub == "dump-ui":
+        els = payload.get("elements") or []
+        lines.append(f"dump-ui: {payload.get('element_count', len(els))} els{_scene_flags(payload.get('scene'))}")
+        if els:
+            lines.append("top: " + ", ".join(_fmt_el_pill(e) for e in els[:8]))
+    elif sub == "long-screen":
+        slices = [s.get("path", "") for s in (payload.get("slices") or [])]
+        lines.append(
+            f"long-screen: {payload.get('slice_count', len(slices))} slices | bottom={payload.get('reached_bottom_early')}"
+        )
+        for p in slices[:6]:
+            lines.append(f"  slice: {p}")
+    elif sub == "shell":
+        raw_lines = [ln.strip() for ln in str(payload.get("output", "")).splitlines() if ln.strip()]
+        if raw_lines:
+            lines.extend(raw_lines[:6])
+            if len(raw_lines) > 6:
+                lines.append(f"... ({len(raw_lines) - 6} more lines in JSON)")
+    elif sub == "connect":
+        lines.append(f"device: {payload.get('host')}:{payload.get('port')}")
+    elif sub == "deliver-file":
+        lines.append(f"delivered: {payload.get('local_file')} -> open_with={payload.get('open_with_result')}")
+    elif sub in ("push", "install", "clean-temp", "daemon", "config"):
+        summary_kv = [
+            f"{k}={payload[k]}"
+            for k in ("status", "running", "daemon_addr", "output_dir", "remote_path")
+            if k in payload and payload[k] is not None
+        ]
+        if summary_kv:
+            lines.append("info: " + " ".join(summary_kv[:5]))
+
+    fb = payload.get("feedback")
+    if isinstance(fb, dict):
+        fb_mode = fb.get("mode", "?")
+        sc_chg = f" | changed={fb['scene_changed']}" if "scene_changed" in fb else ""
+        el_cnt = f" | els={fb['after_element_count']}" if "after_element_count" in fb else ""
+        lines.append(f"feedback: mode={fb_mode}{sc_chg}{el_cnt}{_scene_flags(fb.get('after_scene'))}")
+
+        added = fb.get("added_elements") or []
+        if added:
+            lines.append(f"+ added({fb.get('added_count', len(added))}): " + ", ".join(_fmt_el_pill(e) for e in added[:8]))
+        elif fb.get("interactive_targets"):
+            its = fb["interactive_targets"][:8]
+            lines.append("targets: " + ", ".join(_fmt_el_pill(e) for e in its))
+        elif fb.get("after_elements"):
+            aes = fb["after_elements"][:8]
+            lines.append("elements: " + ", ".join(_fmt_el_pill(e) for e in aes))
+
+        rem = fb.get("removed_texts") or []
+        if rem:
+            lines.append("- removed: " + ", ".join(str(x)[:20] for x in rem[:5]))
+
+        if fb.get("screenshot_path"):
+            res = fb.get("image_resolution") or fb.get("crop_resolution") or ["?", "?"]
+            kb = round((fb.get("compressed_bytes") or 0) / 1024, 1)
+            preset_s = f", preset={fb['preset']}" if fb.get("preset") else ""
+            lines.append(f"screen: {fb['screenshot_path']} ({res[0]}x{res[1]}, {kb}KB{preset_s})")
+
+    return "\n".join(lines[:15])
 
 
 def get_local_lan_ip(target_host: str) -> str:

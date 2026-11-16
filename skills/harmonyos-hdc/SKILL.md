@@ -2,52 +2,71 @@
 name: harmonyos-hdc
 description: >-
   Pure-Python HarmonyOS NEXT / 6.0 HDC (OpenHarmony Device Connector) wireless
-  debugging client and Agent UI automation toolkit (v3.3). Enforces Brain-Cerebellum
-  (Main-Agent / Sub-Agent) context optimization, single-shot closed-loop UI actions
-  (-F diff/both/auto/crop), annotated screenshots, universal progressive JPEG
-  screenshots, zero-inertia dead-stop scrolling (-k 220ms) resilient against Taobao
-  waterfall/video bugs, native viewport slices, device temp auto-cleanup, and a live
-  daemon console log with per-command duration and gap timing.
+  debugging client and Agent UI automation toolkit (v4.0). Implements the
+  Brain (Main) – Cerebellum (Subagent) – Hand (hdc-claw) 3-layer architecture,
+  5-part rolling handoff context, single-hop Compact Stdout feedback (eliminating
+  redundant read_file turns), fast|hd VLM image presets, zero-inertia dead-stop
+  scrolling (-k 220ms), device temp auto-cleanup, and a live daemon console.
 ---
 
-# HarmonyOS HDC Wireless Debugging & Agent UI Automation (`HDC-Claw` v3.3)
+# HarmonyOS HDC Wireless Debugging & Agent UI Automation (`HDC-Claw` v4.0)
 
-## 1. Mandatory Brain–Cerebellum Strategy (大脑-小脑分层上下文优化策略)
+## 1. Brain–Cerebellum–Hand 3-Layer Architecture (三层协同与分代接力规约)
 
-> [!IMPORTANT]
-> **Context Hygiene Rule for Main Agent (主 Agent “大脑” 准则):**
-> UI automation generates high-volume transient data (`dump-ui` JSON trees, coordinate diffs, retry loops, and multiple screenshot slices). To prevent polluting the Main Agent's context window:
-> 1. **Direct Execution Threshold ($\le 2$ steps)**: Only run `hdc-claw` directly in the Main Agent when performing a simple 1–2 command action (e.g., checking connection, launching a known app, or taking a single snapshot).
-> 2. **Delegate to Cerebellum Subagent ($> 2$ steps or Long-Page Reading)**: Whenever a task involves **multi-step UI navigation, form filling, cross-sandbox file delivery (`deliver-file`), troubleshooting popups, or reading long scrollable pages (`long-screen`)**, the Main Agent (**大脑 / Brain**) MUST delegate device operation to a **Subagent (**小脑 / Cerebellum**)**:
->    - **What the Brain sends**: High-level goal, target device `host:port` (if known), input files/data, and expected return schema.
->    - **What the Cerebellum Subagent does**: Executes `hdc-claw` closed-loop commands (`-F diff`, `-F both`, `batch`, `long-screen`), reads `slice_01.jpg`, `slice_02.jpg`, ... piece-by-piece in its own isolated context, and returns **only a concise summary/structured result + final verification screenshot path** back to the Brain.
+| Layer | Role | Model / Tool | Responsibility |
+| :--- | :--- | :--- | :--- |
+| **大脑 (Brain)** | 主 Agent | High-tier model | 统筹全局规划、**唯一状态编辑者**、核验阶段产出并裁剪过时笔记 |
+| **小脑 (Cerebellum)** | 子 Agent | `invoke_subagent` (`Model="flash"`) | 单棒 **8~10 步** 运动闭环，吸收所有中间截图，只带 4 段汇报退场 |
+| **手 (Hand)** | `hdc-claw` | Pure-Python CLI (v4.0) | 物理操控 + **Compact Stdout 单跳直出** + `--preset fast|hd` 视觉压缩 |
 
-### Recommended Subagent Prompt Template (小脑调用模板)
+### Delegation & 5-Part Rolling Context Rules
+1. **Direct vs. Delegate**: Simple 1–2 command actions run directly in the Brain. Multi-step UI navigation, form filling, H5 workflows, or multi-slice reading MUST be delegated to a short-lived Cerebellum subagent (`Model="flash"`, or `"flash_lite"` for purely mechanical steps).
+2. **Inline Cheat Sheet (Zero Cold-Start Turn)**: Paste the fixed 16-line 《手操作速查卡》 at the top of the subagent Prompt so it acts immediately on Turn 1 without wasting a `read_file` turn on `SKILL.md`.
+3. **5-Section Prompt Order** (Brain edits & prunes every epoch):
+   `1. 操作 Skills (固定速查卡) → 2. 大目标 → 3. 已完成阶段目标 → 4. 笔记 (已知信息 & 避坑) → 5. 本棒阶段目标 (+ 最新截图路径)`
+4. **Triple Exit / Stop-Loss Cap**: Stop immediately on ① stage goal achieved, ② **~8–10 device commands**, or ③ same action failed **2 consecutive times**.
+
+### Copy-Paste 5-Part Subagent Prompt Template
 ```text
-You are the HarmonyOS Cerebellum Operator. Use `hdc-claw` (or `python -m hdc_claw`) to complete the following device task:
-- Task: <describe concrete UI goal or long-page extraction task>
-- Guidelines:
-  1. Always use `-F diff` or `-F summary` on `tap`, `input-text`, and `launch` to execute and verify in a single closed-loop command.
-  2. Use `-F auto` when the surface may be canvas-only (Taobao PDP/评价, JD H5); use `-F both --annotate` when you need the UI diff and a visual proof in one call.
-  3. For long scrollable pages (especially complex ones like Taobao/WeChat), run `hdc-claw long-screen --pages 4` and call `read_file` on each image in `slices` (`*_slice_01.jpg`, `*_slice_02.jpg`, ...) sequentially one by one—never read only the full stitched image if text is small.
-  4. Return ONLY the extracted structured information and the path to the final verification screenshot.
+## 1. 操作 Skills（固定《手操作速查卡》— 禁止调 read_file 读本说明书，直接执行 hdc-claw）
+- 单跳直出（省轮次）：tap / input-text / launch / batch / screen 默认直接在终端打印 <=15 行高密度摘要与坐标；看到终端输出即可决策下一步，无需再调 read_file 读 hdc_last_output.json！
+- 常用闭环指令：
+  • 点击：hdc-claw tap --text "目标" -F auto [-W 0.5]
+  • 输入：hdc-claw input-text --target-text "输入框" --text "内容" [--submit] -F diff
+  • 连招（确定性多步必合并）：hdc-claw batch --steps '["tap-text A", "sleep 0.3", "tap-text B"]' -F auto
+  • 看图：优先 -F diff；仅当视觉必要时加 -F auto / -F screen（默认 --preset fast 720px，仅小字密集阅读时加 --preset hd），用 read_file 看返回的 screen 路径。
+- 退场铁律（满足任一立刻停止）：① 本棒阶段目标完成；② 已执行 8~10 条设备命令；③ 同一操作连续失败 2 次。
+- 必须按 4 行格式向主 Agent 收口汇报：
+  1) 完成情况：<达成 | 未完待续-到达步数上限 | 失败止损>
+  2) 新事实：<本棒确认的页面信息/已填字段/进度>
+  3) 新踩的坑：<无效坐标/弹窗/耗时规则>
+  4) 最新状态：<最新截图路径 + 当前界面简述>
+
+## 2. 大目标
+<填写用户总目标与核心约束>
+
+## 3. 已完成阶段目标
+<填写之前经主 Agent 验收通过的阶段里程碑；首棒填“无”>
+
+## 4. 笔记（已知信息 & 避坑）
+<填写当前阶段相关账号/参数/避坑记录；过时信息由主 Agent 剔除>
+
+## 5. 本棒阶段目标
+<明确本棒唯一需攻克的子阶段目标与验收标志；如有交接截图请附 path>
 ```
 
 ---
 
-## 2. Core v3.3 Architecture & Highlights
+## 2. Core v4.0 Architecture & Highlights
 
 1. **Zero Binary Dependency**: Pure Python socket implementation of the HDC binary protocol; no `hdc.exe`, no DevEco Studio, no OpenHarmony SDK required.
-2. **Single-Packet Binary-Clean Execution (`CMD_UNITY_EXECUTE = 1001` + `TCP_NODELAY`)**: Eliminates PTY allocation latency, terminal echo noise, and `gzip`/`base64` CPU overhead.
-3. **Local Keep-Alive Multiplexer Daemon (`127.0.0.1:18710`)**: Spawns detached via WMI on Windows, maintaining an authenticated RSA-3072 session across CLI runs.
-4. **Kernel-Level `/bin/uinput` Touch & Key Fast-Path**: Injects touch and keys in `~90ms` on-device (5x faster than `uitest uiInput`).
-5. **Warm UI Tree Cache**: Resolves coordinates in `<5ms`, falling back to a fresh dump on cache miss.
-6. **Closed-Loop Feedback (`-F`)**: `diff`/`summary`/`full` (UI), `screen` (image), `both` (UI+image in one pipeline), `auto` (UI unless the tree is canvas-empty, then image), `crop` (matched element region). Add `--annotate` to draw element boxes and IDs on the image.
-7. **Taobao-Resilient Zero-Inertia Scrolling (`-k 220`) & Native Slices**: A 220 ms stationary hold before release kills inertial fling in ArkUI/Taobao `WaterFlow` lists, generating seam-free native viewport slices.
-8. **Device Temp Hygiene**: `/data/local/tmp/{snap_1.jpeg,hdc_snap.jpeg,hdc_long.jpeg,hdc_ui*.json}` are deleted after capture by default. Use `--keep-device-temp` to retain them or `clean-temp` to sweep leftovers.
-9. **Live Daemon Console**: The keep-alive window prints a `TIME | ID | DUR | GAP | CMD` table with `SLOW`/`ERR` markers and optional per-op detail (`daemon --verbose`), mirrored to `~/.gemini/hdc_daemon.log`.
-10. **Zero-Config Outputs**: `--output` is optional on every command. JSON → `~/.gemini/hdc_last_output.json`, snapshot → `hdc_last_screen.jpg`, long-screen → `hdc_last_long.json`. Configure once with `hdc-claw config --output-dir D:\hdc_runs`.
-11. **Correct Power Modes**: `keep-awake` uses `power-shell wakeup` + `power-shell timeout -o <ms>` (not performance mode 602). `performance` is opt-in; `normal` restores mode 600 and the default timeout.
+2. **Compact Stdout Single-Hop Feedback (v4.0 Default)**: Action commands (`tap`, `input-text`, `launch`, `batch`, `ui`, `long-screen`, `shell`, `screen`) print a `<=15`-line summary directly to `stdout` so Cerebellum subagents skip redundant `read_file` calls (`--quiet-stdout` / `-q` suppresses inline summaries).
+3. **Dual VLM Screenshot Presets (`--preset fast|hd`)**: `fast` (720px wide, q=58 Progressive JPEG, ~25–45KB, default for action feedback & `screen --mode snapshot`) and `hd` (1000px wide, q=68, default for `long-screen`).
+4. **Single-Packet Binary-Clean Execution (`CMD_UNITY_EXECUTE = 1001` + `TCP_NODELAY`)** & **Local Keep-Alive Daemon (`127.0.0.1:18710`)**.
+5. **Kernel-Level `/bin/uinput` Touch & Key Fast-Path** & **Warm UI Tree Cache**.
+6. **Closed-Loop Feedback (`-F`)**: `diff`/`summary`/`full` (UI), `screen` (image), `both` (UI+image in one pipeline), `auto` (UI unless canvas-empty), `crop` (matched element region), plus `--annotate`.
+7. **Taobao-Resilient Zero-Inertia Scrolling (`-k 220`) & Native Slices**.
+8. **Device Temp Hygiene**, **Live Daemon Console**, **Zero-Config Outputs**, and **Correct Power Modes**.
 
 ---
 

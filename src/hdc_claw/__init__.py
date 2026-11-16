@@ -31,6 +31,7 @@ from .ui import (
     compute_ui_diff,
     execute_action_with_feedback,
     find_matching_elements,
+    format_compact_stdout,
     get_local_lan_ip,
     invalidate_ui_cache,
     load_ui_cache,
@@ -38,12 +39,14 @@ from .ui import (
     save_ui_cache,
 )
 from .vision import (
+    VLM_PRESETS,
     compress_image_bytes,
+    resolve_vlm_preset,
     run_long_screen,
     stitch_and_slice_frames,
 )
 
-__version__ = "3.3.0"
+__version__ = "4.0.0"
 __all__ = [
     "HdcSession",
     "DaemonClientSession",
@@ -65,8 +68,11 @@ __all__ = [
     "find_matching_elements",
     "compute_ui_diff",
     "execute_action_with_feedback",
+    "format_compact_stdout",
     "cleanup_device_temp",
     "resolve_element_from_cache_or_dump",
+    "VLM_PRESETS",
+    "resolve_vlm_preset",
     "compress_image_bytes",
     "run_long_screen",
     "stitch_and_slice_frames",

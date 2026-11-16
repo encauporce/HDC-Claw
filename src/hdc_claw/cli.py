@@ -61,6 +61,7 @@ from .ui import (
 )
 from .vision import (
     compress_image_bytes,
+    resolve_vlm_preset,
     run_long_screen,
 )
 
@@ -327,6 +328,7 @@ def cmd_tap(args):
             annotate=getattr(args, "annotate", False),
             crop_target=target_el,
             keep_device_temp=getattr(args, "keep_device_temp", False),
+            preset=getattr(args, "preset", "fast"),
         )
     finally:
         sess.close()
@@ -400,6 +402,7 @@ def cmd_input_text(args):
             annotate=getattr(args, "annotate", False),
             crop_target=target_el,
             keep_device_temp=getattr(args, "keep_device_temp", False),
+            preset=getattr(args, "preset", "fast"),
         )
     finally:
         sess.close()
@@ -546,6 +549,7 @@ def cmd_batch(args):
                 before_elements=last_elements,
                 annotate=getattr(args, "annotate", False),
                 keep_device_temp=getattr(args, "keep_device_temp", False),
+                preset=getattr(args, "preset", "fast"),
             )
     finally:
         sess.close()
@@ -616,6 +620,7 @@ def cmd_launch(args):
             wait_after=args.wait_after,
             annotate=getattr(args, "annotate", False),
             keep_device_temp=getattr(args, "keep_device_temp", False),
+            preset=getattr(args, "preset", "fast"),
         )
     finally:
         sess.close()
@@ -726,6 +731,7 @@ def cmd_screen(args):
             )
         elif args.mode == "snapshot":
             full_res = getattr(args, "full_res", False)
+            preset = getattr(args, "preset", "fast")
             raw_bytes = capture_screenshot_bytes(
                 sess,
                 temp_path="/data/local/tmp/snap_1.jpeg",
@@ -733,17 +739,26 @@ def cmd_screen(args):
             )
             out_path = resolve_output_path(args.output, DEFAULT_SCREENSHOT_NAME)
             fmt = "WEBP" if out_path.suffix.lower() == ".webp" else "JPEG"
-            quality = getattr(args, "quality", 68)
+            max_w, quality = resolve_vlm_preset(
+                preset, quality=getattr(args, "quality", None), full_res=full_res
+            )
             comp_bytes, img_w, img_h, raw_len = compress_image_bytes(
-                raw_bytes, quality=quality, max_width=None if full_res else 1000, fmt=fmt
+                raw_bytes, quality=quality, max_width=max_w, fmt=fmt
             )
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_bytes(comp_bytes)
             elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
-            print(
-                f"Success! Compressed screenshot saved to: {out_path} "
-                f"({img_w}x{img_h}, {len(comp_bytes)} bytes [raw {raw_len}B], {elapsed_ms}ms)"
-            )
+            kb = round(len(comp_bytes) / 1024, 1)
+            if config.QUIET_STDOUT:
+                print(
+                    f"Success! Compressed screenshot saved to: {out_path} "
+                    f"({img_w}x{img_h}, {len(comp_bytes)} bytes [raw {raw_len}B], {elapsed_ms}ms)"
+                )
+            else:
+                print(
+                    f"[OK] screen/snapshot | {elapsed_ms}ms | preset={'native' if full_res else preset}\n"
+                    f"screen: {out_path} ({img_w}x{img_h}, {kb}KB, raw={raw_len}B)"
+                )
         elif args.mode == "long-snapshot":
             return _run_long_screen_cli(sess, args, t0)
     finally:
@@ -766,7 +781,7 @@ def _run_long_screen_cli(sess, args, t0: float):
     res = run_long_screen(
         sess,
         max_pages=getattr(args, "pages", 4),
-        quality=getattr(args, "quality", 68),
+        quality=getattr(args, "quality", None),
         scroll_x=getattr(args, "scroll_x", 1400),
         start_y=getattr(args, "start_y", 1420),
         end_y=getattr(args, "end_y", 480),
@@ -777,6 +792,7 @@ def _run_long_screen_cli(sess, args, t0: float):
         out_dir=out_dir,
         stem=stem,
         keep_device_temp=getattr(args, "keep_device_temp", False),
+        preset=getattr(args, "preset", "hd"),
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     res["elapsed_ms"] = elapsed_ms
@@ -825,6 +841,7 @@ def cmd_ui(args):
             wait_after=args.wait_after,
             annotate=getattr(args, "annotate", False),
             keep_device_temp=getattr(args, "keep_device_temp", False),
+            preset=getattr(args, "preset", "fast"),
         )
     finally:
         sess.close()
@@ -976,6 +993,12 @@ def _add_feedback_args(parser: argparse.ArgumentParser, default_wait: float = 0.
         help="Draw element boxes/IDs on screen/both/auto feedback images",
     )
     parser.add_argument(
+        "--preset",
+        choices=["fast", "hd"],
+        default="fast",
+        help="VLM screenshot compression preset: fast (720px/q=58, default) or hd (1000px/q=68)",
+    )
+    parser.add_argument(
         "--keep-device-temp",
         action="store_true",
         help="Keep /data/local/tmp temp images/UI dumps instead of deleting them after capture",
@@ -987,10 +1010,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog="hdc-claw",
         description=(
             "HDC-Claw: Pure-Python HarmonyOS NEXT / 6.0 HDC Wireless Client & "
-            "AI Agent Automation Toolkit (v3.3)."
+            "AI Agent Automation Toolkit (v4.0)."
         ),
     )
-    p.add_argument("--version", action="version", version="hdc-claw 3.3.0")
+    p.add_argument("--version", action="version", version="hdc-claw 4.0.0")
     p.add_argument("--host", help="Tablet IP address (defaults to last connected host)")
     p.add_argument("--port", type=int, help="HDC wireless debugging port")
     p.add_argument(
@@ -1000,6 +1023,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-daemon",
         action="store_true",
         help="Bypass local keep-alive multiplexer daemon (127.0.0.1:18710) and open a fresh TCP+RSA connection",
+    )
+    p.add_argument(
+        "-q",
+        "--quiet-stdout",
+        action="store_true",
+        help="Print only the output file path instead of the compact stdout feedback summary",
     )
     sub = p.add_subparsers(dest="subcommand", required=True)
 
@@ -1171,7 +1200,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=1800000,
         help="Screen-off timeout in ms for --mode keep-awake (default 1800000 = 30 min)",
     )
-    p_scr.add_argument("--quality", type=int, default=68, help="JPEG compression quality (default 68)")
+    p_scr.add_argument(
+        "--preset",
+        choices=["fast", "hd"],
+        default="fast",
+        help="VLM screenshot preset: fast (720px/q=58, default) or hd (1000px/q=68)",
+    )
+    p_scr.add_argument("--quality", type=int, default=None, help="Override JPEG compression quality (default depends on --preset)")
     p_scr.add_argument(
         "--full-res",
         action="store_true",
@@ -1204,7 +1239,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Zero-inertia auto-scroll (-k 220ms), capture native viewport slices, and stitch overview (Taobao waterfall & video resilient)",
     )
     p_long.add_argument("--pages", type=int, default=4, help="Max scroll pages to capture (default 4, stops early at bottom)")
-    p_long.add_argument("--quality", type=int, default=68, help="JPEG compression quality (default 68)")
+    p_long.add_argument(
+        "--preset",
+        choices=["fast", "hd"],
+        default="hd",
+        help="VLM slice quality preset: hd (q=68, default for dense reading) or fast (q=58)",
+    )
+    p_long.add_argument("--quality", type=int, default=None, help="Override JPEG compression quality (default depends on --preset)")
     p_long.add_argument("--scroll-x", type=int, default=1400, help="X coordinate for vertical scroll (default 1400)")
     p_long.add_argument("--start-y", type=int, default=1420, help="Scroll start Y coordinate (default 1420)")
     p_long.add_argument("--end-y", type=int, default=480, help="Scroll end Y coordinate (default 480)")
@@ -1335,6 +1376,7 @@ def main():
     started_at = time.time()
     t0 = time.perf_counter()
     config.CURRENT_SUBCOMMAND = args.subcommand
+    config.QUIET_STDOUT = bool(getattr(args, "quiet_stdout", False))
     config.CLIENT_META.clear()
     config.CLIENT_META.update(
         {

@@ -23,6 +23,24 @@ except ImportError:
 from .ui import build_scroll_shell_cmd, cleanup_device_temp, invalidate_ui_cache
 
 
+VLM_PRESETS = {
+    "fast": {"max_width": 720, "quality": 58},
+    "hd": {"max_width": 1000, "quality": 68},
+}
+
+
+def resolve_vlm_preset(
+    preset: str | None = None,
+    quality: int | None = None,
+    full_res: bool = False,
+) -> tuple[int | None, int]:
+    """Resolve VLM compression preset ('fast' or 'hd') into (max_width, quality)."""
+    spec = VLM_PRESETS.get((preset or "fast").lower(), VLM_PRESETS["fast"])
+    max_w = None if full_res else spec["max_width"]
+    q = quality if quality is not None else spec["quality"]
+    return max_w, q
+
+
 def extract_jpeg_payload(raw_bytes: bytes) -> bytes:
     soi = raw_bytes.find(b"\xff\xd8")
     return raw_bytes[soi:] if soi >= 0 else raw_bytes
@@ -232,7 +250,7 @@ def stitch_and_slice_frames(
 def run_long_screen(
     sess: Any,
     max_pages: int = 4,
-    quality: int = 68,
+    quality: int | None = None,
     scroll_x: int = 1400,
     start_y: int = 1420,
     end_y: int = 480,
@@ -243,9 +261,11 @@ def run_long_screen(
     out_dir: Path | None = None,
     stem: str = "long_screen",
     keep_device_temp: bool = False,
+    preset: str = "hd",
 ) -> dict:
     if Image is None:
         raise RuntimeError("Pillow (PIL) is required for long-screen stitching and slicing.")
+    _, resolved_quality = resolve_vlm_preset(preset, quality=quality)
 
     frames: list["Image.Image"] = []
     for page_idx in range(max_pages):
@@ -287,7 +307,7 @@ def run_long_screen(
     if out_dir is None:
         out_dir = Path.cwd()
 
-    stitch_info = stitch_and_slice_frames(frames, out_dir=out_dir, stem=stem, quality=quality)
+    stitch_info = stitch_and_slice_frames(frames, out_dir=out_dir, stem=stem, quality=resolved_quality)
     frame_w, frame_h = frames[0].size
     return {
         "status": "long_screenshot_ready",
