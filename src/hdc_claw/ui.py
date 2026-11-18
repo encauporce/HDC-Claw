@@ -412,11 +412,15 @@ def build_scroll_shell_cmd(
 
 def build_key_shell_cmd(key_val: str | int, engine: str = "uinput") -> str:
     s_val = str(key_val).strip()
+    low = s_val.lower()
+    # HarmonyOS system Back/Home via uitest dispatches reliably to ArkUI/WebView windows
+    if low in ("back", "home"):
+        return f"uitest uiInput keyEvent {low.capitalize()}"
     code = None
     if s_val.isdigit():
         code = int(s_val)
-    elif s_val.lower() in KEYCODE_MAP:
-        code = KEYCODE_MAP[s_val.lower()]
+    elif low in KEYCODE_MAP:
+        code = KEYCODE_MAP[low]
     if engine == "uinput" and code is not None:
         return f"uinput -K -d {code} -u {code}"
     return f"uitest uiInput keyEvent {s_val}"
@@ -425,6 +429,31 @@ def build_key_shell_cmd(key_val: str | int, engine: str = "uinput") -> str:
 def build_base64_input_cmd(x: int, y: int, text: str) -> str:
     b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
     return f'uitest uiInput inputText {x} {y} "$(echo {b64} | base64 -d)"'
+
+
+def build_input_text_shell_cmd(
+    x: int,
+    y: int,
+    text: str,
+    clear_first: bool = False,
+    submit: bool = False,
+    hide_keyboard: bool = False,
+    engine: str = "uinput",
+) -> str:
+    """Build single shell pipeline to focus, select-all/delete existing text, inject UTF-8 text, and submit."""
+    cmds = []
+    if clear_first:
+        cmds.append(
+            f"uitest uiInput click {x} {y}; sleep 0.30; "
+            f"uitest uiInput keyEvent 2072 2017; sleep 0.10; "
+            f"uitest uiInput keyEvent 2055; sleep 0.06"
+        )
+    cmds.append(build_base64_input_cmd(x, y, text))
+    if submit:
+        cmds.append("sleep 0.15; " + build_key_shell_cmd(2054, engine=engine))
+    if hide_keyboard:
+        cmds.append("sleep 0.15; " + build_key_shell_cmd("Back", engine=engine))
+    return "; ".join(cmds)
 
 
 def compute_ui_diff(
@@ -941,6 +970,47 @@ def format_compact_stdout(subcommand: str, payload: dict, out_path: Path) -> str
         lbl = me.get("text") or me.get("label") or me.get("key") or ""
         lbl_str = f' target="{lbl[:24]}"' if lbl else ""
         lines.append(f"action: {payload.get('action')} {payload.get('tapped_coords')}{lbl_str}")
+    elif sub in ("swipe", "key"):
+        lines.append(f"action: {payload.get('action', sub)} {payload.get('command', '')[:60]}")
+    elif sub == "observe":
+        app = payload.get("app") or {}
+        lines.append(
+            f"observe: {app.get('bundle') or '?'} | boxes={payload.get('box_count', 0)} "
+            f"uied={payload.get('used_uied')} ({payload.get('size', ['?', '?'])[0]}x{payload.get('size', ['?', '?'])[1]})"
+        )
+        tgs = payload.get("targets") or []
+        if tgs:
+            lines.append(
+                "boxes: " + ", ".join(
+                    f"[#{t['id']}|{(t.get('text') or t.get('type') or '')[:18]}|{t['center'][0]},{t['center'][1]}]"
+                    for t in tgs[:6]
+                )
+            )
+        if payload.get("annotated_path") or payload.get("screenshot_path"):
+            lines.append(
+                f"screen: {payload.get('screenshot_path')} | annotated={payload.get('annotated_path')}"
+            )
+    elif sub == "step":
+        lines.append(f"step: {payload.get('action')} -> {payload.get('summary', payload.get('status', 'ok'))}")
+        obs = payload.get("observation")
+        if isinstance(obs, dict):
+            app = obs.get("app") or {}
+            lines.append(
+                f"observe: {app.get('bundle') or '?'} | boxes={obs.get('box_count', 0)} "
+                f"uied={obs.get('used_uied')} ({obs.get('size', ['?', '?'])[0]}x{obs.get('size', ['?', '?'])[1]})"
+            )
+            tgs = obs.get("targets") or []
+            if tgs:
+                lines.append(
+                    "boxes: " + ", ".join(
+                        f"[#{t['id']}|{(t.get('text') or t.get('type') or '')[:18]}|{t['center'][0]},{t['center'][1]}]"
+                        for t in tgs[:6]
+                    )
+                )
+            if obs.get("annotated_path") or obs.get("screenshot_path"):
+                lines.append(
+                    f"screen: {obs.get('screenshot_path')} | annotated={obs.get('annotated_path')}"
+                )
     elif sub == "input-text":
         txt = str(payload.get("text", ""))[:24]
         lines.append(f'input: "{txt}" @ {payload.get("coords")} submit={payload.get("submitted")}')
@@ -956,13 +1026,16 @@ def format_compact_stdout(subcommand: str, payload: dict, out_path: Path) -> str
         lines.append(f"dump-ui: {payload.get('element_count', len(els))} els{_scene_flags(payload.get('scene'))}")
         if els:
             lines.append("top: " + ", ".join(_fmt_el_pill(e) for e in els[:8]))
-    elif sub == "long-screen":
-        slices = [s.get("path", "") for s in (payload.get("slices") or [])]
-        lines.append(
-            f"long-screen: {payload.get('slice_count', len(slices))} slices | bottom={payload.get('reached_bottom_early')}"
-        )
-        for p in slices[:6]:
-            lines.append(f"  slice: {p}")
+    elif sub in ("long-screen", "screen"):
+        if "slices" in payload:
+            slices = [s.get("path", "") for s in (payload.get("slices") or [])]
+            lines.append(
+                f"screen/long: {payload.get('slice_count', len(slices))} slices | bottom={payload.get('reached_bottom_early')}"
+            )
+            for p in slices[:6]:
+                lines.append(f"  slice: {p}")
+        elif payload.get("mode"):
+            lines.append(f"mode={payload.get('mode')} note={payload.get('note', '')[:60]}")
     elif sub == "shell":
         raw_lines = [ln.strip() for ln in str(payload.get("output", "")).splitlines() if ln.strip()]
         if raw_lines:
@@ -973,10 +1046,10 @@ def format_compact_stdout(subcommand: str, payload: dict, out_path: Path) -> str
         lines.append(f"device: {payload.get('host')}:{payload.get('port')}")
     elif sub == "deliver-file":
         lines.append(f"delivered: {payload.get('local_file')} -> open_with={payload.get('open_with_result')}")
-    elif sub in ("push", "install", "clean-temp", "daemon", "config"):
+    elif sub in ("push", "install", "clean-temp", "daemon", "config", "skill"):
         summary_kv = [
             f"{k}={payload[k]}"
-            for k in ("status", "running", "daemon_addr", "output_dir", "remote_path")
+            for k in ("status", "running", "daemon_addr", "output_dir", "remote_path", "target_dir")
             if k in payload and payload[k] is not None
         ]
         if summary_kv:

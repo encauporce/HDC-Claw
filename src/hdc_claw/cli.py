@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -27,10 +28,12 @@ from .config import (
     resolve_output_path,
     write_json_output,
 )
+from .controller import HdcController, resolve_app_target
 from .daemon import (
     DAEMON_HOST,
     DAEMON_PORT,
     LocalHdcDaemonServer,
+    report_command_telemetry,
     resolve_session,
     spawn_background_daemon,
     try_connect_daemon,
@@ -42,14 +45,13 @@ from .protocol import (
     push_file_over_shell,
 )
 from .ui import (
-    KNOWN_APPS,
     analyze_and_flatten_ui,
     build_base64_input_cmd,
+    build_input_text_shell_cmd,
     build_key_shell_cmd,
     build_swipe_shell_cmd,
     build_tap_shell_cmd,
     capture_screenshot_bytes,
-    cleanup_device_temp,
     compute_ui_diff,
     execute_action_with_feedback,
     find_matching_elements,
@@ -381,16 +383,15 @@ def cmd_input_text(args):
             )
             cx, cy = target_el["center"]
 
-        cmds = []
-        if args.clear_first:
-            cmds.append(build_tap_shell_cmd(cx, cy, action="click", engine=args.engine))
-        cmds.append(build_base64_input_cmd(cx, cy, args.text))
-        if args.press_enter or args.submit:
-            cmds.append("sleep 0.15; " + build_key_shell_cmd(2054, engine=args.engine))
-        if args.hide_keyboard:
-            cmds.append("sleep 0.15; " + build_key_shell_cmd("Back", engine=args.engine))
-
-        full_cmd = "; ".join(cmds)
+        full_cmd = build_input_text_shell_cmd(
+            cx,
+            cy,
+            args.text,
+            clear_first=args.clear_first,
+            submit=bool(args.press_enter or args.submit),
+            hide_keyboard=args.hide_keyboard,
+            engine=args.engine,
+        )
         out_str, fb_data = execute_action_with_feedback(
             sess,
             full_cmd,
@@ -424,6 +425,137 @@ def cmd_input_text(args):
     write_json_output(args.output, res)
 
 
+def execute_batch_steps(
+    sess,
+    steps: list[str],
+    engine: str = "uinput",
+    feedback_mode: str = "none",
+    wait_after: float = 0.35,
+    annotate: bool = False,
+    keep_device_temp: bool = False,
+    preset: str = "fast",
+) -> tuple[list[dict], dict | None]:
+    """Execute batch step directives within one open HDC session."""
+    results = []
+    last_scene = None
+    last_elements = None
+
+    for step in steps:
+        step_str = step.strip()
+        parts = step_str.split(maxsplit=1)
+        verb = parts[0].lower()
+        rest = parts[1] if len(parts) > 1 else ""
+
+        if verb == "sleep":
+            dur = float(rest)
+            time.sleep(dur)
+            results.append({"step": step_str, "status": f"slept {dur}s"})
+        elif verb in ("click", "double-click", "long-click"):
+            x_s, y_s = rest.split()
+            sh_cmd = build_tap_shell_cmd(int(x_s), int(y_s), action=verb, engine=engine)
+            invalidate_ui_cache()
+            out = sess.run_shell(sh_cmd, timeout=8.0)
+            results.append({"step": step_str, "command": sh_cmd, "output": out.strip()})
+        elif verb == "swipe":
+            coords = rest.split()
+            x1, y1, x2, y2 = map(int, coords[:4])
+            dur = int(coords[4]) if len(coords) > 4 else 400
+            keep_ms = int(coords[5]) if len(coords) > 5 else 220
+            sh_cmd = build_swipe_shell_cmd(x1, y1, x2, y2, duration_ms=dur, engine=engine, keep_ms=keep_ms)
+            invalidate_ui_cache()
+            out = sess.run_shell(sh_cmd, timeout=8.0)
+            results.append({"step": step_str, "command": sh_cmd, "output": out.strip()})
+        elif verb in ("key", "back", "home", "submit"):
+            k_val = {"back": "Back", "home": "Home", "submit": "2054"}.get(verb, rest)
+            sh_cmd = build_key_shell_cmd(k_val, engine=engine)
+            invalidate_ui_cache()
+            out = sess.run_shell(sh_cmd, timeout=6.0)
+            results.append({"step": step_str, "command": sh_cmd, "output": out.strip()})
+        elif verb == "text":
+            t_parts = rest.split(maxsplit=2)
+            x, y, txt = int(t_parts[0]), int(t_parts[1]), t_parts[2]
+            invalidate_ui_cache()
+            out = sess.run_shell(build_base64_input_cmd(x, y, txt), timeout=8.0)
+            results.append({"step": step_str, "output": out.strip()})
+        elif verb in ("tap-text", "tap-key"):
+            el, last_elements, last_scene, used_cache = resolve_element_from_cache_or_dump(
+                sess,
+                text_query=rest if verb == "tap-text" else None,
+                key_query=rest if verb == "tap-key" else None,
+                allow_cache=True,
+            )
+            cx, cy = el["center"]
+            sh_cmd = build_tap_shell_cmd(cx, cy, action="click", engine=engine)
+            invalidate_ui_cache()
+            out = sess.run_shell(sh_cmd, timeout=8.0)
+            results.append(
+                {
+                    "step": step_str,
+                    "tapped_coords": [cx, cy],
+                    "used_cache": used_cache,
+                    "matched": el,
+                    "output": out.strip(),
+                }
+            )
+        elif verb == "wait-text":
+            w_parts = rest.rsplit(maxsplit=1)
+            if len(w_parts) == 2 and re.fullmatch(r"\d+(\.\d+)?", w_parts[1]):
+                query, timeout_s = w_parts[0], float(w_parts[1])
+            else:
+                query, timeout_s = rest, 6.0
+            deadline = time.time() + timeout_s
+            found_el = None
+            while time.time() < deadline:
+                tree = sess.dump_ui_tree()
+                last_scene, last_elements = analyze_and_flatten_ui(tree, compact=True)
+                save_ui_cache(sess.host, sess.port, tree, last_scene, last_elements)
+                _, all_els = analyze_and_flatten_ui(tree, compact=False, include_statusbar=True)
+                matches = find_matching_elements(all_els, text_query=query)
+                if matches:
+                    found_el = matches[0]
+                    break
+                time.sleep(0.25)
+            if not found_el:
+                raise RuntimeError(f"wait-text '{query}' timed out after {timeout_s}s")
+            results.append({"step": step_str, "status": "found", "matched": found_el})
+        elif verb == "shell":
+            out = sess.run_shell(rest, timeout=15.0)
+            results.append({"step": step_str, "output": ANSI_ESCAPE_RE.sub("", out).strip()})
+        elif verb in ("dump-ui", "dump-summary", "dump-diff"):
+            prev_sc, prev_els = last_scene, last_elements
+            tree = sess.dump_ui_tree()
+            f_re = re.compile(rest, re.I) if (verb == "dump-ui" and rest) else None
+            sc, els = analyze_and_flatten_ui(tree, filter_re=f_re, compact=True)
+            if f_re is None:
+                save_ui_cache(sess.host, sess.port, tree, sc, els)
+            last_scene, last_elements = sc, els
+            if verb == "dump-diff":
+                results.append(
+                    {"step": step_str, "diff": compute_ui_diff(prev_sc, prev_els, sc, els)}
+                )
+            else:
+                results.append(
+                    {"step": step_str, "scene": sc, "element_count": len(els), "elements": els}
+                )
+        else:
+            raise ValueError(f"Unknown batch verb: {verb}")
+
+    fb_data = None
+    if feedback_mode and feedback_mode != "none":
+        _, fb_data = execute_action_with_feedback(
+            sess,
+            "true",
+            feedback_mode=feedback_mode,
+            wait_after=wait_after,
+            before_scene=last_scene,
+            before_elements=last_elements,
+            annotate=annotate,
+            keep_device_temp=keep_device_temp,
+            preset=preset,
+        )
+    return results, fb_data
+
+
 def cmd_batch(args):
     t0 = time.perf_counter()
     steps = json.loads(args.steps)
@@ -433,124 +565,17 @@ def cmd_batch(args):
     sess = resolve_session(
         args.host, args.port, force_scan=args.scan, use_daemon=not args.no_daemon
     )
-    results = []
-    engine = args.engine
-    last_scene = None
-    last_elements = None
-
     try:
-        for step in steps:
-            step_str = step.strip()
-            parts = step_str.split(maxsplit=1)
-            verb = parts[0].lower()
-            rest = parts[1] if len(parts) > 1 else ""
-
-            if verb == "sleep":
-                dur = float(rest)
-                time.sleep(dur)
-                results.append({"step": step_str, "status": f"slept {dur}s"})
-            elif verb in ("click", "double-click", "long-click"):
-                x_s, y_s = rest.split()
-                sh_cmd = build_tap_shell_cmd(int(x_s), int(y_s), action=verb, engine=engine)
-                invalidate_ui_cache()
-                out = sess.run_shell(sh_cmd, timeout=8.0)
-                results.append({"step": step_str, "command": sh_cmd, "output": out.strip()})
-            elif verb == "swipe":
-                coords = rest.split()
-                x1, y1, x2, y2 = map(int, coords[:4])
-                dur = int(coords[4]) if len(coords) > 4 else 400
-                sh_cmd = build_swipe_shell_cmd(x1, y1, x2, y2, duration_ms=dur, engine=engine)
-                invalidate_ui_cache()
-                out = sess.run_shell(sh_cmd, timeout=8.0)
-                results.append({"step": step_str, "command": sh_cmd, "output": out.strip()})
-            elif verb in ("key", "back", "home", "submit"):
-                k_val = {"back": "Back", "home": "Home", "submit": "2054"}.get(verb, rest)
-                sh_cmd = build_key_shell_cmd(k_val, engine=engine)
-                invalidate_ui_cache()
-                out = sess.run_shell(sh_cmd, timeout=6.0)
-                results.append({"step": step_str, "command": sh_cmd, "output": out.strip()})
-            elif verb == "text":
-                t_parts = rest.split(maxsplit=2)
-                x, y, txt = int(t_parts[0]), int(t_parts[1]), t_parts[2]
-                invalidate_ui_cache()
-                out = sess.run_shell(build_base64_input_cmd(x, y, txt), timeout=8.0)
-                results.append({"step": step_str, "output": out.strip()})
-            elif verb in ("tap-text", "tap-key"):
-                el, last_elements, last_scene, used_cache = resolve_element_from_cache_or_dump(
-                    sess,
-                    text_query=rest if verb == "tap-text" else None,
-                    key_query=rest if verb == "tap-key" else None,
-                    allow_cache=True,
-                )
-                cx, cy = el["center"]
-                sh_cmd = build_tap_shell_cmd(cx, cy, action="click", engine=engine)
-                invalidate_ui_cache()
-                out = sess.run_shell(sh_cmd, timeout=8.0)
-                results.append(
-                    {
-                        "step": step_str,
-                        "tapped_coords": [cx, cy],
-                        "used_cache": used_cache,
-                        "matched": el,
-                        "output": out.strip(),
-                    }
-                )
-            elif verb == "wait-text":
-                w_parts = rest.rsplit(maxsplit=1)
-                if len(w_parts) == 2 and re.fullmatch(r"\d+(\.\d+)?", w_parts[1]):
-                    query, timeout_s = w_parts[0], float(w_parts[1])
-                else:
-                    query, timeout_s = rest, 6.0
-                deadline = time.time() + timeout_s
-                found_el = None
-                while time.time() < deadline:
-                    tree = sess.dump_ui_tree()
-                    last_scene, last_elements = analyze_and_flatten_ui(tree, compact=True)
-                    save_ui_cache(sess.host, sess.port, tree, last_scene, last_elements)
-                    _, all_els = analyze_and_flatten_ui(tree, compact=False, include_statusbar=True)
-                    matches = find_matching_elements(all_els, text_query=query)
-                    if matches:
-                        found_el = matches[0]
-                        break
-                    time.sleep(0.25)
-                if not found_el:
-                    raise RuntimeError(f"wait-text '{query}' timed out after {timeout_s}s")
-                results.append({"step": step_str, "status": "found", "matched": found_el})
-            elif verb == "shell":
-                out = sess.run_shell(rest, timeout=15.0)
-                results.append({"step": step_str, "output": ANSI_ESCAPE_RE.sub("", out).strip()})
-            elif verb in ("dump-ui", "dump-summary", "dump-diff"):
-                prev_sc, prev_els = last_scene, last_elements
-                tree = sess.dump_ui_tree()
-                f_re = re.compile(rest, re.I) if (verb == "dump-ui" and rest) else None
-                sc, els = analyze_and_flatten_ui(tree, filter_re=f_re, compact=True)
-                if f_re is None:
-                    save_ui_cache(sess.host, sess.port, tree, sc, els)
-                last_scene, last_elements = sc, els
-                if verb == "dump-diff":
-                    results.append(
-                        {"step": step_str, "diff": compute_ui_diff(prev_sc, prev_els, sc, els)}
-                    )
-                else:
-                    results.append(
-                        {"step": step_str, "scene": sc, "element_count": len(els), "elements": els}
-                    )
-            else:
-                raise ValueError(f"Unknown batch verb: {verb}")
-
-        fb_data = None
-        if args.feedback and args.feedback != "none":
-            _, fb_data = execute_action_with_feedback(
-                sess,
-                "true",
-                feedback_mode=args.feedback,
-                wait_after=args.wait_after,
-                before_scene=last_scene,
-                before_elements=last_elements,
-                annotate=getattr(args, "annotate", False),
-                keep_device_temp=getattr(args, "keep_device_temp", False),
-                preset=getattr(args, "preset", "fast"),
-            )
+        results, fb_data = execute_batch_steps(
+            sess,
+            steps,
+            engine=args.engine,
+            feedback_mode=args.feedback,
+            wait_after=args.wait_after,
+            annotate=getattr(args, "annotate", False),
+            keep_device_temp=getattr(args, "keep_device_temp", False),
+            preset=getattr(args, "preset", "fast"),
+        )
     finally:
         sess.close()
 
@@ -582,34 +607,12 @@ def cmd_launch(args):
             write_json_output(args.output, {"bundle_count": len(bundles), "bundles": bundles})
             return
 
-        bundle = args.bundle
-        ability = args.ability
-        if args.app:
-            key = args.app.strip().lower()
-            if key in KNOWN_APPS:
-                bundle, ability = KNOWN_APPS[key]
-            elif args.app.strip() in KNOWN_APPS:
-                bundle, ability = KNOWN_APPS[args.app.strip()]
-            else:
-                bundle = args.app.strip()
-
-        if not bundle:
-            raise ValueError("Specify --app <AppName>, --bundle <bundleName>, or --list-apps")
-
-        if not ability:
-            dump_raw = sess.run_shell(
-                f"bm dump -n {bundle} | grep -E '\"name\": \".*Ability\"' | head -n 15",
-                timeout=8.0,
-            )
-            found_abilities = re.findall(r'"name":\s*"([^"]*Ability[^"]*)"', dump_raw)
-            for pref in ("MainAbility", "EntryAbility"):
-                if pref in found_abilities:
-                    ability = pref
-                    break
-            if not ability and found_abilities:
-                ability = found_abilities[0]
-            if not ability:
-                ability = "MainAbility"
+        bundle, ability = resolve_app_target(
+            sess,
+            app=args.app,
+            bundle=args.bundle,
+            ability=args.ability,
+        )
 
         uri_part = f" -U '{args.uri}'" if args.uri else ""
         sh_cmd = f"aa start -b {bundle} -a {ability}{uri_part}"
@@ -761,6 +764,22 @@ def cmd_screen(args):
                 )
         elif args.mode == "long-snapshot":
             return _run_long_screen_cli(sess, args, t0)
+        elif args.mode == "ground":
+            ctrl = HdcController(
+                host=args.host,
+                port=args.port,
+                force_scan=args.scan,
+                use_daemon=not args.no_daemon,
+                emit_telemetry=False,
+            )
+            ctrl._sess = sess
+            obs = ctrl.observe(
+                preset=getattr(args, "preset", "fast"),
+                ground="auto",
+                full_res=getattr(args, "full_res", False),
+                keep_device_temp=getattr(args, "keep_device_temp", False),
+            )
+            write_json_output(args.output, obs)
     finally:
         sess.close()
 
@@ -792,7 +811,7 @@ def _run_long_screen_cli(sess, args, t0: float):
         out_dir=out_dir,
         stem=stem,
         keep_device_temp=getattr(args, "keep_device_temp", False),
-        preset=getattr(args, "preset", "hd"),
+        preset=getattr(args, "preset", "fast"),
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     res["elapsed_ms"] = elapsed_ms
@@ -800,36 +819,157 @@ def _run_long_screen_cli(sess, args, t0: float):
     write_json_output(str(json_out), res)
 
 
-def cmd_long_screen(args):
-    t0 = time.perf_counter()
-    sess = resolve_session(
-        args.host, args.port, force_scan=args.scan, use_daemon=not args.no_daemon
-    )
-    try:
-        _run_long_screen_cli(sess, args, t0)
-    finally:
-        sess.close()
-
-
-def cmd_ui(args):
-    t0 = time.perf_counter()
-    action = args.action
-    engine = args.engine
-    if action in ("click", "double-click", "long-click"):
-        sh_cmd = build_tap_shell_cmd(args.x, args.y, action=action, engine=engine)
-    elif action == "swipe":
-        dur = args.duration or 400
-        keep_ms = getattr(args, "keep_ms", 0)
-        sh_cmd = build_swipe_shell_cmd(
-            args.x, args.y, args.x2, args.y2, duration_ms=dur, engine=engine, keep_ms=keep_ms
+def cmd_observe(args):
+    """Capture screenshot + UI tree + optional UIED grounding via HdcController."""
+    with HdcController(
+        host=args.host,
+        port=args.port,
+        force_scan=args.scan,
+        use_daemon=not args.no_daemon,
+        emit_telemetry=False,
+    ) as ctrl:
+        obs = ctrl.observe(
+            preset=args.preset,
+            ground=args.ground,
+            out_dir=args.out_dir,
+            stem=args.stem,
+            step_idx=args.step_idx,
+            full_res=args.full_res,
+            keep_device_temp=args.keep_device_temp,
+            include_tree=args.include_tree,
         )
-    elif action == "key":
-        sh_cmd = build_key_shell_cmd(args.val, engine=engine)
-    elif action == "text":
-        sh_cmd = build_base64_input_cmd(args.x, args.y, args.val)
-    else:
-        raise ValueError(f"Unsupported action: {action}")
+    write_json_output(args.output, obs)
 
+
+def cmd_step(args):
+    """Execute a standard JSON/CLI action spec via HdcController."""
+    if args.stdin:
+        spec = json.loads(sys.stdin.read())
+    elif args.json:
+        spec = json.loads(args.json)
+    else:
+        spec = {"action": args.action}
+        if args.target_id is not None:
+            spec["target_id"] = args.target_id
+        if args.x is not None:
+            spec["x"] = args.x
+        if args.y is not None:
+            spec["y"] = args.y
+        if args.x2 is not None:
+            spec["x2"] = args.x2
+        if args.y2 is not None:
+            spec["y2"] = args.y2
+        if args.direction:
+            spec["direction"] = args.direction
+        if args.text is not None:
+            spec["text"] = args.text
+        if args.val is not None:
+            spec["val"] = args.val
+        if args.app:
+            spec["app"] = args.app
+        if args.bundle:
+            spec["bundle"] = args.bundle
+        if args.ability:
+            spec["ability"] = args.ability
+        if args.forbid:
+            spec["forbid"] = args.forbid
+        spec["clear_first"] = not args.no_clear
+        spec["submit"] = not args.no_submit
+        spec["keep_ms"] = args.keep_ms
+        if args.wait_after is not None:
+            spec["wait_after"] = args.wait_after
+
+    with HdcController(
+        host=args.host,
+        port=args.port,
+        force_scan=args.scan,
+        use_daemon=not args.no_daemon,
+        engine=args.engine,
+        emit_telemetry=False,
+    ) as ctrl:
+        res = ctrl.step(
+            spec,
+            observe_after=args.observe_after,
+            preset=args.preset,
+            ground=args.ground,
+            out_dir=args.out_dir,
+        )
+    write_json_output(args.output, res)
+
+
+def cmd_swipe(args):
+    """Execute directional or coordinate swipe (dead-stop -k 220ms by default)."""
+    t0 = time.perf_counter()
+    with HdcController(
+        host=args.host,
+        port=args.port,
+        force_scan=args.scan,
+        use_daemon=not args.no_daemon,
+        engine=args.engine,
+        emit_telemetry=False,
+    ) as ctrl:
+        spec: dict = {
+            "action": "swipe",
+            "duration_ms": args.duration,
+            "keep_ms": args.keep_ms,
+            "wait_after": args.wait_after if args.feedback == "none" else 0.0,
+        }
+        if args.direction:
+            cached_wh = ctrl.infer_cached_screen_size()
+            if cached_wh is None:
+                obs = ctrl.observe(preset="fast", ground="off")
+                ctrl.last_observation = obs
+                cached_wh = tuple(obs["size"])
+            spec["direction"] = args.direction
+        else:
+            if None in (args.x, args.y, args.x2, args.y2):
+                raise ValueError("Specify --direction or all of --x --y --x2 --y2 for swipe.")
+            spec.update({"x": args.x, "y": args.y, "x2": args.x2, "y2": args.y2})
+            cached_wh = None
+
+        if args.feedback != "none":
+            sess = ctrl.ensure_session()
+            pw, ph = cached_wh if cached_wh else (ctrl.infer_cached_screen_size() or (1080, 2400))
+            if args.direction:
+                dirs = {
+                    "down": (pw // 2, int(ph * 0.72), pw // 2, int(ph * 0.28)),
+                    "up": (pw // 2, int(ph * 0.30), pw // 2, int(ph * 0.75)),
+                    "left": (int(pw * 0.82), ph // 2, int(pw * 0.18), ph // 2),
+                    "right": (int(pw * 0.18), ph // 2, int(pw * 0.82), ph // 2),
+                }
+                x1, y1, x2, y2 = dirs[args.direction]
+            else:
+                x1, y1, x2, y2 = args.x, args.y, args.x2, args.y2
+            sh_cmd = build_swipe_shell_cmd(
+                x1, y1, x2, y2, duration_ms=args.duration, engine=args.engine, keep_ms=args.keep_ms
+            )
+            out_str, fb_data = execute_action_with_feedback(
+                sess,
+                sh_cmd,
+                feedback_mode=args.feedback,
+                wait_after=args.wait_after,
+                annotate=args.annotate,
+                keep_device_temp=args.keep_device_temp,
+                preset=args.preset,
+            )
+            res = {
+                "action": "swipe",
+                "engine": args.engine,
+                "via_daemon": getattr(sess, "is_daemon_client", False),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "command": sh_cmd,
+                "output": out_str,
+                "feedback": fb_data,
+            }
+        else:
+            res = ctrl.step(spec)
+    write_json_output(args.output, res)
+
+
+def cmd_key(args):
+    """Send a hardware/system key event (Back, Home, 2054, etc.)."""
+    t0 = time.perf_counter()
+    sh_cmd = build_key_shell_cmd(args.val, engine=args.engine)
     sess = resolve_session(
         args.host, args.port, force_scan=args.scan, use_daemon=not args.no_daemon
     )
@@ -839,24 +979,74 @@ def cmd_ui(args):
             sh_cmd,
             feedback_mode=args.feedback,
             wait_after=args.wait_after,
-            annotate=getattr(args, "annotate", False),
-            keep_device_temp=getattr(args, "keep_device_temp", False),
-            preset=getattr(args, "preset", "fast"),
+            annotate=args.annotate,
+            keep_device_temp=args.keep_device_temp,
+            preset=args.preset,
         )
     finally:
         sess.close()
-    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     res = {
-        "action": action,
-        "engine": engine,
+        "action": "key",
+        "val": args.val,
+        "engine": args.engine,
         "via_daemon": getattr(sess, "is_daemon_client", False),
-        "elapsed_ms": elapsed_ms,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         "command": sh_cmd,
         "output": out_str,
     }
     if fb_data:
         res["feedback"] = fb_data
     write_json_output(args.output, res)
+
+
+def _find_packaged_skill_dir() -> Path | None:
+    """Locate the canonical `skills/harmonyos-hdc` source folder."""
+    here = Path(__file__).resolve()
+    for parent in (here.parents[2], here.parents[3] if len(here.parents) > 3 else here.parents[2]):
+        cand = parent / "skills" / "harmonyos-hdc"
+        if (cand / "SKILL.md").exists():
+            return cand
+    return None
+
+
+def cmd_skill(args):
+    """Sync or inspect the canonical `harmonyos-hdc` skill installation."""
+    target = Path(args.target).expanduser().resolve()
+    source = Path(args.source).expanduser().resolve() if getattr(args, "source", None) else _find_packaged_skill_dir()
+
+    if args.action == "status":
+        write_json_output(
+            args.output,
+            {
+                "status": "ok",
+                "source_dir": str(source) if source else None,
+                "target_dir": str(target),
+                "installed": (target / "SKILL.md").exists(),
+                "legacy_hdc_tool_present": (target / "scripts" / "hdc_tool.py").exists(),
+            },
+        )
+        return
+
+    if not source or not (source / "SKILL.md").exists():
+        raise FileNotFoundError("Could not locate source skills/harmonyos-hdc directory; pass --source.")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        # Clean legacy monolithic copy and stale caches cleanly before syncing
+        legacy_tool = target / "scripts" / "hdc_tool.py"
+        if legacy_tool.exists():
+            legacy_tool.unlink()
+        shutil.rmtree(target / "scripts" / "__pycache__", ignore_errors=True)
+
+    shutil.copytree(source, target, dirs_exist_ok=True)
+    write_json_output(
+        args.output,
+        {
+            "status": "installed",
+            "source_dir": str(source),
+            "target_dir": str(target),
+        },
+    )
 
 
 def cmd_deliver_file(args):
@@ -996,7 +1186,7 @@ def _add_feedback_args(parser: argparse.ArgumentParser, default_wait: float = 0.
         "--preset",
         choices=["fast", "hd"],
         default="fast",
-        help="VLM screenshot compression preset: fast (720px/q=58, default) or hd (1000px/q=68)",
+        help="VLM screenshot preset: fast (720px/q=58, recommended default for navigation) or hd (1000px/q=68, recommended for dense/small text)",
     )
     parser.add_argument(
         "--keep-device-temp",
@@ -1010,11 +1200,11 @@ def build_parser() -> argparse.ArgumentParser:
         prog="hdc-claw",
         description=(
             "HDC-Claw: Pure-Python HarmonyOS NEXT / 6.0 HDC Wireless Client & "
-            "AI Agent Automation Toolkit (v4.0)."
+            "Model-Agnostic AI Agent Automation Toolkit (v5.0)."
         ),
     )
-    p.add_argument("--version", action="version", version="hdc-claw 4.0.0")
-    p.add_argument("--host", help="Tablet IP address (defaults to last connected host)")
+    p.add_argument("--version", action="version", version="hdc-claw 5.0.0")
+    p.add_argument("--host", help="Device IP address (defaults to last connected host)")
     p.add_argument("--port", type=int, help="HDC wireless debugging port")
     p.add_argument(
         "--scan", action="store_true", help="Force scan ports 30000-49999 if connection fails/times out"
@@ -1031,6 +1221,68 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print only the output file path instead of the compact stdout feedback summary",
     )
     sub = p.add_subparsers(dest="subcommand", required=True)
+
+    # --- Tier 1: Closed-Loop Perception & Step Contract ---
+    # observe
+    p_obs = sub.add_parser(
+        "observe",
+        help="Single-session capture of screenshot + UI layout + native/UIED numbered grounding (#1..#N)",
+    )
+    p_obs.add_argument("--preset", choices=["fast", "hd"], default="fast", help="Screenshot preset (default: fast)")
+    p_obs.add_argument(
+        "--ground",
+        choices=["auto", "native", "uied", "off"],
+        default="auto",
+        help="Grounding mode: auto (native + UIED fallback), native, uied (force OpenCV), or off",
+    )
+    p_obs.add_argument("--out-dir", help="Optional directory to save step screen/annotated images")
+    p_obs.add_argument("--stem", help="Optional filename stem")
+    p_obs.add_argument("--step-idx", type=int, help="Optional numeric step index for filenames")
+    p_obs.add_argument("--full-res", action="store_true", help="Preserve device-native screenshot width")
+    p_obs.add_argument("--include-tree", action="store_true", help="Embed raw UI JSON tree in output")
+    p_obs.add_argument("--keep-device-temp", action="store_true", help="Keep /data/local/tmp files")
+    p_obs.add_argument("--output", help="Optional output JSON file path")
+    p_obs.set_defaults(func=cmd_observe)
+
+    # step
+    p_step = sub.add_parser(
+        "step",
+        help="Execute a canonical action JSON/directive against latest observation (tap, tap_and_type, swipe, key, launch, batch)",
+    )
+    p_step.add_argument("--json", help="Inline JSON action spec, e.g. '{\"action\":\"tap\",\"target_id\":17}'")
+    p_step.add_argument("--stdin", action="store_true", help="Read action spec JSON from stdin")
+    p_step.add_argument(
+        "--action",
+        choices=[
+            "tap", "click", "double-click", "long-click",
+            "tap_and_type", "type", "swipe", "scroll_down", "scroll_up", "scroll_left", "scroll_right",
+            "key", "back", "home", "launch", "wait", "shell", "batch",
+        ],
+        help="Action name when not passing --json/--stdin",
+    )
+    p_step.add_argument("--target-id", type=int, help="Box ID #i from latest `observe`")
+    p_step.add_argument("--x", type=int)
+    p_step.add_argument("--y", type=int)
+    p_step.add_argument("--x2", type=int)
+    p_step.add_argument("--y2", type=int)
+    p_step.add_argument("--direction", choices=["up", "down", "left", "right"])
+    p_step.add_argument("--text", help="Text to inject for tap_and_type/type")
+    p_step.add_argument("--val", help="Key name/code for key action")
+    p_step.add_argument("--app")
+    p_step.add_argument("--bundle")
+    p_step.add_argument("--ability")
+    p_step.add_argument("--forbid", nargs="*", default=[], help="Disallow tapping targets containing these substrings")
+    p_step.add_argument("--no-clear", action="store_true", help="Do not Ctrl+A + Del clear before typing")
+    p_step.add_argument("--no-submit", action="store_true", help="Do not press Enter after typing")
+    p_step.add_argument("--keep-ms", type=int, default=220, help="Dead-stop hold ms for swipe (default: 220)")
+    p_step.add_argument("--wait-after", type=float, default=None, help="Settle wait seconds")
+    p_step.add_argument("--engine", choices=["uinput", "uitest"], default="uinput")
+    p_step.add_argument("--observe-after", action="store_true", help="Capture fresh `observe` right after action")
+    p_step.add_argument("--preset", choices=["fast", "hd"], default="fast")
+    p_step.add_argument("--ground", choices=["auto", "native", "uied", "off"], default="auto")
+    p_step.add_argument("--out-dir", help="Optional directory for --observe-after artifacts")
+    p_step.add_argument("--output", help="Optional output JSON file path")
+    p_step.set_defaults(func=cmd_step)
 
     # daemon
     p_dm = sub.add_parser("daemon", help="Manage local keep-alive HDC multiplexer daemon (127.0.0.1:18710)")
@@ -1122,7 +1374,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_in.add_argument("--y", type=int, help="Input box Y coordinate (auto-detected if omitted)")
     p_in.add_argument("--key", help="Locate input box by key substring/regex")
     p_in.add_argument("--target-text", "--tap-text", dest="target_text", help="Locate input box by placeholder/text")
-    p_in.add_argument("--clear-first", action="store_true", help="Click input box before typing")
+    p_in.add_argument("--clear-first", action="store_true", help="Select all and clear existing text in input box before typing")
     p_in.add_argument("--press-enter", action="store_true", help="Send Enter key (2054) after typing")
     p_in.add_argument("--submit", action="store_true", help="Alias for --press-enter: send Enter key (2054) after typing")
     p_in.add_argument("--hide-keyboard", action="store_true", help="Send Back key to hide keyboard after typing")
@@ -1182,16 +1434,16 @@ def build_parser() -> argparse.ArgumentParser:
     # screen
     p_scr = sub.add_parser(
         "screen",
-        help="Control screen wake state or capture high-compression low-loss snapshot / long-snapshot",
+        help="Control screen wake state or capture snapshot / grounded image / zero-inertia long-snapshot",
     )
     p_scr.add_argument(
         "--mode",
-        choices=["keep-awake", "performance", "normal", "snapshot", "long-snapshot"],
+        choices=["keep-awake", "performance", "normal", "snapshot", "ground", "long-snapshot"],
         required=True,
         help=(
             "keep-awake (wake + extend screen timeout), performance (power mode 602, opt-in), "
-            "normal (restore mode 600 + default timeout), snapshot (compressed JPEG), or "
-            "long-snapshot (zero-inertia scroll + native viewport slices)"
+            "normal (restore mode 600 + default timeout), snapshot (compressed JPEG), "
+            "ground (snapshot + native/UIED boxes), or long-snapshot (zero-inertia scroll + native slices)"
         ),
     )
     p_scr.add_argument(
@@ -1204,13 +1456,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--preset",
         choices=["fast", "hd"],
         default="fast",
-        help="VLM screenshot preset: fast (720px/q=58, default) or hd (1000px/q=68)",
+        help="VLM screenshot preset: fast (720px/q=58, recommended default) or hd (1000px/q=68, for dense/small text)",
     )
     p_scr.add_argument("--quality", type=int, default=None, help="Override JPEG compression quality (default depends on --preset)")
     p_scr.add_argument(
         "--full-res",
         action="store_true",
-        help="Compress at device-native width instead of the AI-optimized 1000px JPEG",
+        help="Preserve device-native width (larger/slower than preset JPEG; use when pixel-exact detail is needed)",
     )
     p_scr.add_argument("--pages", type=int, default=4, help="Max pages to scroll for long-snapshot (default 4)")
     p_scr.add_argument("--scroll-x", type=int, default=1400, help="X coordinate for vertical scroll (default 1400)")
@@ -1233,41 +1485,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_scr.add_argument("--output", help="Optional output JSON or image path (auto-named when omitted)")
     p_scr.set_defaults(func=cmd_screen)
 
-    # long-screen (dedicated alias for scrolling long screenshot + slice generation)
-    p_long = sub.add_parser(
-        "long-screen",
-        help="Zero-inertia auto-scroll (-k 220ms), capture native viewport slices, and stitch overview (Taobao waterfall & video resilient)",
+    # swipe
+    p_sw = sub.add_parser(
+        "swipe",
+        help="Swipe by direction (up/down/left/right) or explicit coordinates (zero-inertia -k 220ms by default)",
     )
-    p_long.add_argument("--pages", type=int, default=4, help="Max scroll pages to capture (default 4, stops early at bottom)")
-    p_long.add_argument(
-        "--preset",
-        choices=["fast", "hd"],
-        default="hd",
-        help="VLM slice quality preset: hd (q=68, default for dense reading) or fast (q=58)",
-    )
-    p_long.add_argument("--quality", type=int, default=None, help="Override JPEG compression quality (default depends on --preset)")
-    p_long.add_argument("--scroll-x", type=int, default=1400, help="X coordinate for vertical scroll (default 1400)")
-    p_long.add_argument("--start-y", type=int, default=1420, help="Scroll start Y coordinate (default 1420)")
-    p_long.add_argument("--end-y", type=int, default=480, help="Scroll end Y coordinate (default 480)")
-    p_long.add_argument("--duration", type=int, default=450, help="Scroll drag duration in ms (default 450)")
-    p_long.add_argument("--keep-ms", type=int, default=220, help="Hold stationary time at end of drag in ms to kill inertial fling (default 220)")
-    p_long.add_argument(
-        "--scroll-engine",
-        choices=["touch-hold", "wheel"],
-        default="touch-hold",
-        help="Scroll engine: touch-hold (uinput -T -m -k dead-stop) or wheel (uinput -M -s mouse wheel)",
-    )
-    p_long.add_argument("--settle", type=float, default=0.35, help="Settle wait in seconds after each scroll (default 0.35)")
-    p_long.add_argument(
-        "--keep-device-temp",
-        action="store_true",
-        help="Keep /data/local/tmp/hdc_long.jpeg instead of deleting it after capture",
-    )
-    p_long.add_argument(
-        "--output",
-        help="Optional output manifest path (slices saved alongside; auto-named when omitted)",
-    )
-    p_long.set_defaults(func=cmd_long_screen)
+    p_sw.add_argument("--direction", choices=["up", "down", "left", "right"], help="Semantic swipe direction")
+    p_sw.add_argument("--x", type=int)
+    p_sw.add_argument("--y", type=int)
+    p_sw.add_argument("--x2", type=int)
+    p_sw.add_argument("--y2", type=int)
+    p_sw.add_argument("--duration", type=int, default=400, help="Swipe duration in ms (default 400)")
+    p_sw.add_argument("--keep-ms", type=int, default=220, help="Dead-stop hold ms at release (default 220)")
+    p_sw.add_argument("--engine", choices=["uinput", "uitest"], default="uinput")
+    _add_feedback_args(p_sw, default_wait=0.35)
+    p_sw.add_argument("--output", help="Optional output JSON file path")
+    p_sw.set_defaults(func=cmd_swipe)
+
+    # key
+    p_key = sub.add_parser("key", help="Send a system/navigation key event (Back, Home, 2054, etc.)")
+    p_key.add_argument("--val", required=True, help="Key name or code (Back, Home, Enter, 2054, ...)")
+    p_key.add_argument("--engine", choices=["uinput", "uitest"], default="uinput")
+    _add_feedback_args(p_key, default_wait=0.35)
+    p_key.add_argument("--output", help="Optional output JSON file path")
+    p_key.set_defaults(func=cmd_key)
 
     # clean-temp
     p_clean = sub.add_parser(
@@ -1282,24 +1523,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_clean.add_argument("--output", help="Optional output JSON file path")
     p_clean.set_defaults(func=cmd_clean_temp)
 
-    # ui
-    p_ui = sub.add_parser("ui", help="Execute low-level touch or key action (defaults to fast uinput engine)")
-    p_ui.add_argument(
-        "--action",
-        choices=["click", "double-click", "long-click", "swipe", "key", "text"],
-        required=True,
+    # skill
+    p_skill = sub.add_parser(
+        "skill",
+        help="Sync or inspect canonical `harmonyos-hdc` agent skill installation",
     )
-    p_ui.add_argument("--x", type=int, help="X coordinate")
-    p_ui.add_argument("--y", type=int, help="Y coordinate")
-    p_ui.add_argument("--x2", type=int, help="End X coordinate (for swipe)")
-    p_ui.add_argument("--y2", type=int, help="End Y coordinate (for swipe)")
-    p_ui.add_argument("--duration", type=int, default=400, help="Swipe duration in ms (default 400)")
-    p_ui.add_argument("--keep-ms", type=int, default=0, help="Hold stationary ms at end of swipe to prevent inertial fling (default 0, use 220 for dead-stop)")
-    p_ui.add_argument("--val", help="Key code/name (Back, Home, 2054) or UTF-8 text")
-    p_ui.add_argument("--engine", choices=["uinput", "uitest"], default="uinput", help="Engine (default: uinput)")
-    _add_feedback_args(p_ui, default_wait=0.35)
-    p_ui.add_argument("--output", help="Optional output JSON file path")
-    p_ui.set_defaults(func=cmd_ui)
+    p_skill.add_argument("action", choices=["install", "status"], nargs="?", default="status")
+    p_skill.add_argument("--source", help="Override source skills/harmonyos-hdc directory")
+    p_skill.add_argument(
+        "--target",
+        default=str(Path.home() / ".gemini" / "config" / "skills" / "harmonyos-hdc"),
+        help="Target skill installation directory",
+    )
+    p_skill.add_argument("--output", help="Optional output JSON file path")
+    p_skill.set_defaults(func=cmd_skill)
 
     # deliver-file
     p_deliv = sub.add_parser(
@@ -1340,34 +1577,16 @@ def send_telemetry(
     error: str,
 ):
     """Report this CLI invocation to the daemon console (local IPC only; never spawns one)."""
-    saved = load_saved_target()
-    target_host = host or saved.get("host")
-    target_port = port or saved.get("port")
-    if not target_host or not target_port:
-        return
-    for _ in range(3):
-        client = try_connect_daemon(target_host, int(target_port), timeout=0.1)
-        if client is None:
-            time.sleep(0.05)
-            continue
-        try:
-            client._call(
-                {
-                    "op": "log",
-                    "argv": " ".join(sys.argv[1:]),
-                    "started_at": started_at,
-                    "elapsed_ms": elapsed_ms,
-                    "ok": ok,
-                    "error": error,
-                    "client": config.CLIENT_META,
-                },
-                timeout=1.0,
-            )
-        except Exception:
-            pass
-        finally:
-            client.close()
-        return
+    report_command_telemetry(
+        host,
+        port,
+        " ".join(sys.argv[1:]),
+        started_at,
+        elapsed_ms,
+        ok=ok,
+        error=error,
+        client_meta=config.CLIENT_META,
+    )
 
 
 def main():

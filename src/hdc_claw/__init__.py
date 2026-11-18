@@ -2,6 +2,10 @@
 HDC-Claw: Pure-Python HarmonyOS NEXT / 6.0 HDC Protocol Client & AI Agent UI Automation Toolkit.
 """
 
+from .controller import (
+    HdcController,
+    resolve_app_target,
+)
 from .daemon import (
     DAEMON_HOST,
     DAEMON_PORT,
@@ -10,6 +14,12 @@ from .daemon import (
     resolve_session,
     spawn_background_daemon,
     try_connect_daemon,
+)
+from .grounding import (
+    annotate_grounding_bytes,
+    build_grounding,
+    extract_tree_grounding,
+    infer_logical_screen_size,
 )
 from .protocol import (
     HdcSession,
@@ -23,6 +33,7 @@ from .ui import (
     KNOWN_APPS,
     analyze_and_flatten_ui,
     build_base64_input_cmd,
+    build_input_text_shell_cmd,
     build_key_shell_cmd,
     build_scroll_shell_cmd,
     build_swipe_shell_cmd,
@@ -38,6 +49,7 @@ from .ui import (
     resolve_element_from_cache_or_dump,
     save_ui_cache,
 )
+from .uied_core import has_uied_deps
 from .vision import (
     VLM_PRESETS,
     compress_image_bytes,
@@ -46,8 +58,15 @@ from .vision import (
     stitch_and_slice_frames,
 )
 
-__version__ = "4.0.0"
+__version__ = "5.0.0"
 __all__ = [
+    "HdcController",
+    "resolve_app_target",
+    "build_grounding",
+    "extract_tree_grounding",
+    "annotate_grounding_bytes",
+    "infer_logical_screen_size",
+    "has_uied_deps",
     "HdcSession",
     "DaemonClientSession",
     "LocalHdcDaemonServer",
@@ -64,6 +83,7 @@ __all__ = [
     "build_scroll_shell_cmd",
     "build_key_shell_cmd",
     "build_base64_input_cmd",
+    "build_input_text_shell_cmd",
     "analyze_and_flatten_ui",
     "find_matching_elements",
     "compute_ui_diff",

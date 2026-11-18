@@ -29,8 +29,8 @@ def _make_sample_jpeg(width: int = 1260, height: int = 2720) -> bytes:
 
 
 class TestV4Features(unittest.TestCase):
-    def test_version_is_4_0_0(self):
-        self.assertEqual(__version__, "4.0.0")
+    def test_version_is_5_0_0(self):
+        self.assertEqual(__version__, "5.0.0")
 
     def test_resolve_vlm_preset(self):
         self.assertEqual(resolve_vlm_preset("fast"), (720, 58))

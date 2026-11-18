@@ -528,6 +528,54 @@ def try_connect_daemon(host: str, port: int, timeout: float = 0.15) -> DaemonCli
         return None
 
 
+def report_command_telemetry(
+    host: str | None,
+    port: int | None,
+    argv: str,
+    started_at: float,
+    elapsed_ms: float,
+    ok: bool = True,
+    error: str = "",
+    client_meta: dict | None = None,
+    sess: Any = None,
+) -> bool:
+    """Report a CLI or HdcController operation to the live daemon console/log."""
+    payload = {
+        "op": "log",
+        "argv": argv,
+        "started_at": started_at,
+        "elapsed_ms": elapsed_ms,
+        "ok": ok,
+        "error": error,
+        "client": client_meta if client_meta is not None else CLIENT_META,
+    }
+    if sess is not None and getattr(sess, "is_daemon_client", False):
+        try:
+            sess._call(payload, timeout=1.0)
+            return True
+        except Exception:
+            return False
+
+    saved = load_saved_target()
+    target_host = host or saved.get("host")
+    target_port = port or saved.get("port")
+    if not target_host or not target_port:
+        return False
+    for _ in range(3):
+        client = try_connect_daemon(target_host, int(target_port), timeout=0.1)
+        if client is None:
+            time.sleep(0.05)
+            continue
+        try:
+            client._call(payload, timeout=1.0)
+            return True
+        except Exception:
+            return False
+        finally:
+            client.close()
+    return False
+
+
 def spawn_background_daemon(host: str, port: int, verbose: bool = False):
     verbose_flag = " --verbose" if (
         verbose or os.environ.get("HDC_DAEMON_VERBOSE", "") == "1"

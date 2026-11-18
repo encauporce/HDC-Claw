@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hdc-claw"
-version = "4.0.0"
-description = "Pure-Python HarmonyOS NEXT / 6.0 HDC Wireless Protocol Client & AI Agent Automation Toolkit"
+version = "5.0.0"
+description = "Pure-Python HarmonyOS NEXT / 6.0 HDC Wireless Protocol Client & Model-Agnostic AI Agent Automation Toolkit"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
@@ -40,6 +40,12 @@ classifiers = [
 dependencies = [
     "cryptography>=3.4.0",
     "Pillow>=9.0.0",
+]
+
+[project.optional-dependencies]
+uied = [
+    "opencv-python-headless>=4.8.0",
+    "numpy>=1.24.0",
 ]
 
 [project.urls]
