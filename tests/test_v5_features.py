@@ -634,6 +634,135 @@ class TestV5Features(unittest.TestCase):
             self.assertEqual(len(imgs), 2)
             self.assertNotEqual(imgs[0]["data"], imgs[1]["data"])
 
+    def test_systemone_and_lmstudio_backend_adapters_and_no_high_recheck(self):
+        import base64
+        import importlib.util
+        import types
+        from unittest import mock
+
+        loop_path = Path(__file__).resolve().parents[1] / "skills" / "harmonyos-hdc" / "scripts" / "decision_loop.py"
+        spec = importlib.util.spec_from_file_location("decision_loop_backends", loop_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1. SystemOne adapter converts input_blocks -> {model, state, images, questions}
+        seen_sys: list[tuple[str, dict]] = []
+
+        def _fake_http_sys(url, payload=None, timeout_sec=30.0, headers=None):
+            seen_sys.append((url, payload))
+            return {
+                "answers": {
+                    "screen_state": {"type": "choice", "choice": "ready_to_act", "confidence": 0.78},
+                    "target_box": {"type": "choice", "choice": "#3", "confidence": 0.65, "probabilities": {"#3": 0.65}},
+                    "interaction_mode": {"type": "choice", "choice": "tap_and_type", "confidence": 0.74},
+                    "action_risk": {"type": "choice", "choice": "safe", "confidence": 0.99},
+                },
+                "usage": {"input_tokens": 900, "output_tokens": 0},
+            }
+
+        with mock.patch.object(mod, "_http_json", side_effect=_fake_http_sys):
+            cli = mod.SystemOneDecisionClient("http://127.0.0.1:8899", model="vllm-d3-flash", timeout_ms=20000)
+            self.assertFalse(cli.supports_resolution)
+            res = cli.decisions.create(
+                model="gemini-decision-1",
+                input=[
+                    {"type": "image", "data": base64.b64encode(b"orig").decode(), "mime_type": "image/jpeg"},
+                    {"type": "image", "data": base64.b64encode(b"ann").decode(), "mime_type": "image/jpeg"},
+                    {"type": "text", "text": "[GOAL] search"},
+                ],
+                questions={"target_box": {"type": "choice", "instructions": "pick", "criteria": {"#3": "box 3"}}},
+            )
+            self.assertEqual(seen_sys[0][0], "http://127.0.0.1:8899/v1/systemone")
+            self.assertEqual(seen_sys[0][1]["model"], "vllm-d3-flash")
+            self.assertEqual(len(seen_sys[0][1]["images"]), 2)
+            self.assertTrue(seen_sys[0][1]["images"][0].startswith("data:image/jpeg;base64,"))
+            self.assertIn("[GOAL] search", seen_sys[0][1]["state"])
+            self.assertEqual(res.answers["target_box"].choice, "#3")
+            self.assertAlmostEqual(res.answers["target_box"].confidence, 0.65)
+
+        # 2. OpenAI-compatible LM Studio VLM adapter strips <think> blocks and parses structured JSON
+        seen_oai: list[tuple[str, dict]] = []
+
+        def _fake_http_oai(url, payload=None, timeout_sec=30.0, headers=None):
+            seen_oai.append((url, payload))
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "<think>checking box 3</think>\n"
+                            + json.dumps(
+                                {
+                                    "screen_state": "ready_to_act",
+                                    "target_box": "#3",
+                                    "interaction_mode": "tap_and_type",
+                                    "action_risk": "safe",
+                                    "confidence": 0.91,
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+
+        with mock.patch.object(mod, "_http_json", side_effect=_fake_http_oai):
+            vlm = mod.OpenAICompatDecisionClient("http://127.0.0.1:1234/v1", model="local-vlm")
+            res2 = vlm.decisions.create(
+                model="gemini-decision-1",
+                input=[
+                    {"type": "image", "data": "AA==", "mime_type": "image/jpeg"},
+                    {"type": "text", "text": "pick box"},
+                ],
+                questions={
+                    "screen_state": {"type": "choice", "instructions": "s", "criteria": {"ready_to_act": "ok"}},
+                    "target_box": {"type": "choice", "instructions": "b", "criteria": {"#3": "box 3"}},
+                    "interaction_mode": {"type": "choice", "instructions": "m", "criteria": {"tap_and_type": "t"}},
+                    "action_risk": {"type": "choice", "instructions": "r", "criteria": {"safe": "s"}},
+                },
+            )
+            self.assertEqual(seen_oai[0][0], "http://127.0.0.1:1234/v1/chat/completions")
+            self.assertEqual(seen_oai[0][1]["model"], "local-vlm")
+            self.assertEqual(res2.answers["target_box"].choice, "#3")
+            self.assertAlmostEqual(res2.answers["target_box"].confidence, 0.91)
+
+        # 3. Local backend with supports_resolution=False skips redundant high-res recheck even if conf < 0.35
+        jpg = _make_canvas_bytes(720, 1560)
+        tree = {
+            "attributes": {"bounds": "[0,0][720,1560]", "bundleName": "com.shop.app"},
+            "children": [
+                {"attributes": {"type": "Button", "clickable": "true", "enabled": "true", "text": "搜索", "bounds": "[80,120][600,190]"}, "children": []}
+            ],
+        }
+        fake_sess = _FakeSession(tree, jpg)
+        ctrl = HdcController(emit_telemetry=False)
+        ctrl._sess = fake_sess
+        call_counter = {"n": 0}
+
+        class _LowConfLocalClient:
+            supports_resolution = False
+            model = "vllm-d3-flash"
+
+            class decisions:
+                @staticmethod
+                def create(**_kw):
+                    call_counter["n"] += 1
+                    return types.SimpleNamespace(
+                        answers={
+                            "screen_state": types.SimpleNamespace(choice="ready_to_act", confidence=0.8),
+                            "target_box": types.SimpleNamespace(choice="#1", confidence=0.22),
+                            "interaction_mode": types.SimpleNamespace(choice="tap", confidence=0.7),
+                            "action_risk": types.SimpleNamespace(choice="safe", confidence=0.95),
+                        }
+                    )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            obs = ctrl.observe(out_dir=Path(tmp), step_idx=1, ground="native")
+            obs["used_uied"] = True
+            _, _, _, calls = mod._decide_with_fallback(
+                ctrl, _LowConfLocalClient(), obs, "goal", "", [], [], True, [], [], True, "fast", Path(tmp), 1
+            )
+            self.assertEqual(calls, 1)
+            self.assertEqual(call_counter["n"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

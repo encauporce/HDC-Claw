@@ -66,8 +66,9 @@ hdc-claw skill install --target ~/.codex/skills/harmonyos-hdc
 ### 🤖 Brain–Cerebellum–Hand Operating Model
 
 1. **Everyday Default — Brain Gives Intent Only, Cerebellum Drives (`scripts/decision_loop.py`)**
-   - For routine app flows (launching, searching, browsing, multi-app price comparison), the main Agent (**Brain**) simply delegates **intent** (`--goal` or `--queue tasks.json`) to the **Cerebellum** (`pip install "hdc-claw[uied]" google-genai`, set `GEMINI_API_KEY`) instead of micromanaging step-by-step clicks.
-   - Sends **both** un-occluded original + `#1..#N` annotated images to `gemini-decision-1`, caps per-call HTTP timeout (`--timeout-ms 12000`), and pairs `--queue tasks.json` with the **zero-LLM** `--wait-event` watcher so the Brain only wakes on final completion or specific failures.
+   - For routine app flows (launching, searching, browsing, multi-app price comparison), the main Agent (**Brain**) simply delegates **intent** (`--goal` or `--queue tasks.json`) to the **Cerebellum** (`--backend auto|systemone|lmstudio|gemini`) instead of micromanaging step-by-step clicks.
+   - Supports **local zero-API-key decision models** (e.g., LM Studio's `vllm-d3-flash` over `/v1/systemone` with auto-start helper on `127.0.0.1:8899`, or general VLMs on `127.0.0.1:1234/v1`) as well as cloud `gemini-decision-1`.
+   - Sends **both** un-occluded original + `#1..#N` annotated images, and pairs `--queue tasks.json` with the **zero-LLM** `--wait-event` watcher so the Brain only wakes on final completion or specific failures.
 2. **Escalation / Precision / Key-Free Fallback — Brain Uses Direct Commands (`hdc-claw` CLI / `HdcController`)**
    - The Brain steps in directly with `observe` / `step --observe-after` / `batch` / `screen --mode long-snapshot` / `deliver-file` only when rescuing a stuck/handed-off Cerebellum stage, handling delicate/irreversible ops, reading dense multi-page slices, or running in a 100% Key-free setup (any VLM/LLM acts as Brain+Eye directly — `src/hdc_claw/` itself has zero AI SDK dependencies).
 
@@ -215,7 +216,7 @@ hdc-claw skill install --target ~/.codex/skills/harmonyos-hdc
 #### 4. 大小脑协作分工规范（怎么让 Agent 用）
 
 - **日常默认（大脑只给意图，小脑全权跑闭环）**：
-  配置 `GEMINI_API_KEY` 后，主 Agent（大脑）不要一步步亲自 `observe / tap`，只需把目标意图（`--goal` 或 `tasks.json`）交给 `decision_loop.py`（小脑），并可用 `--wait-event tasks.json --on fail` 并行挂起监听；小脑会自动完成双图识别、`dumpUI+UIED` 标框与融合 `step` 推进。
+  支持本地零 Key 的 LM Studio 决策模型（`vllm-d3-flash` 走 `/v1/systemone`，自动拉起或直连 `127.0.0.1:8899`）、本地 VLM（`127.0.0.1:1234/v1`）以及云端 `gemini-decision-1`（`--backend auto|systemone|lmstudio|gemini`）。主 Agent 只需把目标意图（`--goal` 或 `tasks.json`）交给 `decision_loop.py`，并用 `--wait-event tasks.json --on fail` 并行监听，小脑会自动完成双图识别与融合推进。
 - **困难接管 / 精细动作 / 无 Key 兜底（大脑直接用命令）**：
   仅当小脑返回 `handoff` / `max_steps` 需救场、遇到高风险/验证码/精细长截屏（`long-snapshot`）/传文件（`deliver-file`），或无 `GEMINI_API_KEY` 环境时，才由大脑（或子 Agent）直接调用 `observe` + `step --observe-after` / `batch` / `input-text` 亲自控制。
 

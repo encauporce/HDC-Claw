@@ -230,14 +230,20 @@ def build_grounding(
     }
 
 
-def _load_tag_font() -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
-    for candidate in ("C:/Windows/Fonts/msyhbd.ttc", "C:/Windows/Fonts/arialbd.ttf"):
+def _load_tag_font(canvas_w: int = 720) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+    size = max(16, min(28, int(round(canvas_w * 0.023))))
+    for candidate in (
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/segoeuib.ttf",
+        "C:/Windows/Fonts/consolab.ttf",
+        "C:/Windows/Fonts/msyhbd.ttc",
+    ):
         try:
-            return ImageFont.truetype(candidate, 15)
+            return ImageFont.truetype(candidate, size)
         except Exception:
             continue
     try:
-        return ImageFont.load_default(size=15)
+        return ImageFont.load_default(size=size)
     except Exception:
         return ImageFont.load_default()
 
@@ -259,31 +265,47 @@ def _place_non_overlapping_badge(
     canvas_h: int,
     placed: list[tuple[int, int, int, int]],
 ) -> tuple[int, int, int, int]:
-    """Choose a badge rectangle around `(px1, py1, px2, py2)` minimizing overlap with existing badges."""
-    raw_candidates = [
-        (px1, py1 - bh),
-        (px1 + 1, py1 + 1),
-        (px2 - bw - 1, py1 + 1),
-        (px1, py2),
-        (px2 - bw - 1, py2 - bh - 1),
-        (px1 + 1, py2 - bh - 1),
-        ((px1 + px2 - bw) // 2, py1 - bh),
-        (px2 + 2, py1),
-        (px1 - bw - 2, py1),
-    ]
-    for step in (1, 2, 3):
-        shift_x = step * (bw + 3)
-        raw_candidates.append((px1 + shift_x, py1 - bh))
-        raw_candidates.append((px1 + shift_x, py1 + 1))
+    """Place a badge at the box's diagonal intersection, sliding inside/along diagonals on overlap."""
+    cx = (px1 + px2) // 2
+    cy = (py1 + py2) // 2
+    bx = cx - bw // 2
+    by = cy - bh // 2
+    box_w = max(1, px2 - px1)
+    box_h = max(1, py2 - py1)
+
+    raw_candidates: list[tuple[int, int]] = [(bx, by)]
+
+    # Slide along the two diagonals and horizontally around center before falling back to edges
+    for step in (1, 2, 3, 4):
+        dx = max(4, int(step * max(bw * 0.65, box_w * 0.14)))
+        dy = max(4, int(step * max(bh * 0.75, box_h * 0.14)))
+        for sx in (1, -1):
+            raw_candidates.append((bx + sx * dx, by))
+        for sy in (1, -1):
+            raw_candidates.append((bx, by + sy * dy))
+        for sx in (1, -1):
+            for sy in (1, -1):
+                raw_candidates.append((bx + sx * dx, by + sy * dy))
+
+    raw_candidates.extend(
+        [
+            (px1 + 2, py1 + 2),
+            (px2 - bw - 2, py1 + 2),
+            (px1 + 2, py2 - bh - 2),
+            (px2 - bw - 2, py2 - bh - 2),
+            (px1, py1 - bh),
+            (px1, py2),
+        ]
+    )
 
     best_rect: tuple[int, int, int, int] | None = None
     best_overlap = 1 << 60
     max_x = max(0, canvas_w - bw)
     max_y = max(0, canvas_h - bh)
 
-    for cx, cy in raw_candidates:
-        rx1 = max(0, min(max_x, cx))
-        ry1 = max(0, min(max_y, cy))
+    for cand_x, cand_y in raw_candidates:
+        rx1 = max(0, min(max_x, cand_x))
+        ry1 = max(0, min(max_y, cand_y))
         rect = (rx1, ry1, rx1 + bw, ry1 + bh)
         overlap = sum(_rect_inter_area(rect, prev) for prev in placed)
         if overlap == 0:
@@ -299,38 +321,45 @@ def annotate_grounding_bytes(
     targets: list[dict[str, Any]],
     logical_w: int,
     logical_h: int,
-    quality: int = 80,
+    quality: int = 85,
 ) -> bytes:
-    """Draw numbered `#id` bounding boxes (blue=native, green=uied) with collision-avoidant badges."""
+    """Draw `#id` boxes (blue=native, green=uied) with diagonals and centered crisp badges."""
     im = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     w, h = im.size
     sx, sy = w / max(1.0, float(logical_w)), h / max(1.0, float(logical_h))
     draw = ImageDraw.Draw(im)
-    font = _load_tag_font()
+    font = _load_tag_font(w)
 
-    scaled_items: list[tuple[int, int, int, int, str, str]] = []
+    scaled_items: list[tuple[int, int, int, int, str, str, str]] = []
     for t in targets:
         x1, y1, x2, y2 = t["bounds"]
         px1, py1 = max(0, min(w - 1, int(x1 * sx))), max(0, min(h - 1, int(y1 * sy)))
         px2, py2 = max(0, min(w - 1, int(x2 * sx))), max(0, min(h - 1, int(y2 * sy)))
         if px2 <= px1 or py2 <= py1:
             continue
-        col = "#0066FF" if t.get("source") == "native" else "#009944"
-        draw.rectangle([px1, py1, px2, py2], outline=col, width=2)
-        scaled_items.append((px1, py1, px2, py2, f"#{t['id']}", col))
+        is_native = t.get("source") == "native"
+        line_col = "#0066FF" if is_native else "#009944"
+        fill_col = "#0044CC" if is_native else "#007A33"
+        draw.rectangle([px1, py1, px2, py2], outline=line_col, width=2)
+        draw.line([(px1, py1), (px2, py2)], fill=line_col, width=1)
+        draw.line([(px1, py2), (px2, py1)], fill=line_col, width=1)
+        scaled_items.append((px1, py1, px2, py2, f"#{t['id']}", line_col, fill_col))
 
     placed_badges: list[tuple[int, int, int, int]] = []
-    for px1, py1, px2, py2, tag, col in scaled_items:
+    pad_x, pad_y = 5, 4
+    for px1, py1, px2, py2, tag, _line_col, fill_col in scaled_items:
         tb = draw.textbbox((0, 0), tag, font=font)
-        tw, th = tb[2] - tb[0], tb[3] - tb[1]
-        bw, bh = tw + 6, th + 4
+        tw, th = max(1, tb[2] - tb[0]), max(1, tb[3] - tb[1])
+        bw, bh = tw + pad_x * 2, th + pad_y * 2
         rx1, ry1, rx2, ry2 = _place_non_overlapping_badge(
             px1, py1, px2, py2, bw, bh, w, h, placed_badges
         )
         placed_badges.append((rx1, ry1, rx2, ry2))
-        draw.rectangle([rx1, ry1, rx2, ry2], fill=col, outline="white", width=1)
-        draw.text((rx1 + 3, ry1 + 1), tag, fill="white", font=font)
+        draw.rounded_rectangle([rx1, ry1, rx2, ry2], radius=3, fill=fill_col, outline="white", width=1)
+        tx = rx1 + (bw - tw) // 2 - tb[0]
+        ty = ry1 + (bh - th) // 2 - tb[1]
+        draw.text((tx, ty), tag, fill="white", font=font)
 
     buf = io.BytesIO()
-    im.save(buf, format="JPEG", quality=quality, optimize=True, progressive=True, subsampling=2)
+    im.save(buf, format="JPEG", quality=max(85, quality), optimize=True, progressive=True, subsampling=0)
     return buf.getvalue()

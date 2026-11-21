@@ -4,10 +4,13 @@ All subcommands accept global `--host <ip> --port <port> [--scan] [--no-daemon] 
 
 ## 1. Everyday Cerebellum & Queue Reference (`decision_loop.py`)
 
-In normal workflows, the Brain specifies intent via `--goal` or `tasks.json` and lets `decision_loop.py` drive the phone:
+In normal workflows, the Brain specifies intent via `--goal` or `tasks.json` and lets `decision_loop.py` drive the phone. Supported backends (`--backend auto|systemone|lmstudio|gemini`):
+- `--backend systemone [--systemone-url http://127.0.0.1:8899/v1/systemone]` — native `/v1/systemone` protocol for local `vllm-d3-flash` (auto-launches LM Studio's downloaded `vllm-d3-flash-GGUF` via bundled `llama-server.exe` with `-b 6144 -ub 6144` when port `8899` isn't already running; `--no-auto-start` to disable).
+- `--backend lmstudio [--base-url http://127.0.0.1:1234/v1] [--model <id>]` — OpenAI-compatible `/v1/chat/completions` VLM endpoint.
+- `--backend gemini` — `gemini-decision-1` (`GEMINI_API_KEY` + `google-genai`, default `--timeout-ms 12000`).
 
 ### Single-Intent Mode
-`python scripts/decision_loop.py --app <alias_or_bundle> --goal "<unconditional sequential stages>" [--input-text "..."] [--forbid 确认收货 立即付款] [--max-steps 8] [--preset fast|hd] [--timeout-ms 12000] [--restore-normal]`
+`python scripts/decision_loop.py [--backend auto|systemone|lmstudio|gemini] --app <alias_or_bundle> --goal "<unconditional sequential stages>" [--input-text "..."] [--forbid 确认收货 立即付款] [--max-steps 8] [--preset fast|hd] [--timeout-ms 0] [--restore-normal]`
 
 ### Background Task Queue (`--queue tasks.json [--restore-normal] [--timeout-ms 12000]`)
 Run multiple stage intents in one Keep-Alive session; outcomes + monotonic `event_seq`/`events` are written atomically under a file lock after each task so an external Brain can concurrently call `append_queue_tasks(...)` or append pending cards while the queue runs:

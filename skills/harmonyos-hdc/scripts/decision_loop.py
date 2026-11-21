@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """
-External Optional `gemini-decision-1` Closed-Loop Driver for HDC-Claw.
+External Multi-Backend Closed-Loop Driver for HDC-Claw.
 
 Lives outside the core `hdc-claw` package (which stays 100% model-agnostic)
 and connects via `HdcController` over the shared daemon session.
 
-Requirements:
-  pip install "hdc-claw[uied]" google-genai
-  env GEMINI_API_KEY=...
+Supported decision backends (`--backend auto|systemone|lmstudio|gemini`):
+  1. `systemone`: Local llama.cpp `/v1/systemone` endpoint (e.g. LM Studio's
+     `ggml-org/vllm-d3-flash-GGUF` decision model; zero cloud keys needed).
+  2. `lmstudio`: OpenAI-compatible `/v1/chat/completions` VLM endpoint
+     (default `http://127.0.0.1:1234/v1`).
+  3. `gemini`: Google `gemini-decision-1` (`pip install google-genai`, `GEMINI_API_KEY`).
 """
 
 from __future__ import annotations
@@ -17,10 +20,16 @@ import base64
 from contextlib import contextmanager
 import json
 import os
+from pathlib import Path
+import re
+import subprocess
 import threading
 import time
-from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlparse
+import urllib.error
+import urllib.request
 
 import numpy as np
 from PIL import Image
@@ -88,6 +97,382 @@ def _prioritize_targets(targets: list[dict[str, Any]], limit: int = 120) -> list
     rest = [t for t in targets if t["id"] not in seen_ids]
     selected = labeled[:limit] + rest[: max(0, limit - len(labeled))]
     return sorted(selected, key=lambda item: int(item.get("id", 0)))
+
+
+def _is_loopback_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _http_opener_for(url: str) -> urllib.request.OpenerDirector:
+    if _is_loopback_url(url):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener()
+
+
+def _http_json(
+    url: str,
+    payload: dict[str, Any] | None = None,
+    timeout_sec: float = 30.0,
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    opener = _http_opener_for(url)
+    req_headers = {"Content-Type": "application/json", **(headers or {})}
+    data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=req_headers, method="POST" if data is not None else "GET")
+    try:
+        with opener.open(req, timeout=max(1.0, timeout_sec)) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        body = err.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"HTTP {err.code} from {url}: {body[:400]}") from err
+
+
+def _extract_images_and_state(input_val: Any) -> tuple[list[str], str]:
+    """Convert Gemini-style `input` blocks into `(image_data_urls, state_text)`."""
+    if isinstance(input_val, str):
+        return [], input_val
+    images: list[str] = []
+    texts: list[str] = []
+    if isinstance(input_val, list):
+        for blk in input_val:
+            if not isinstance(blk, dict):
+                texts.append(str(blk))
+                continue
+            btype = blk.get("type")
+            if btype == "image" and blk.get("data"):
+                mime = blk.get("mime_type") or "image/jpeg"
+                images.append(f"data:{mime};base64,{blk['data']}")
+            elif btype == "text" and blk.get("text"):
+                texts.append(str(blk["text"]))
+    return images, "\n".join(texts)
+
+
+class SystemOneDecisionClient:
+    """Adapter exposing `.decisions.create(...)` over a local llama.cpp `/v1/systemone` endpoint."""
+
+    supports_resolution = False
+
+    def __init__(self, endpoint_url: str = "http://127.0.0.1:8899/v1/systemone", model: str = "vllm-d3-flash", timeout_ms: int = 45000):
+        base = endpoint_url.rstrip("/")
+        if not base.endswith("/v1/systemone"):
+            base = base[:-3] + "/v1/systemone" if base.endswith("/v1") else base + "/v1/systemone"
+        self.endpoint_url = base
+        self.model = model
+        self.timeout_sec = max(2.0, timeout_ms / 1000.0)
+        self.decisions = self
+
+    def create(self, model: str | None = None, input: Any = "", questions: dict[str, Any] | None = None) -> Any:
+        images, state_text = _extract_images_and_state(input)
+        q_dict = dict(questions or {})
+        use_model = model if (model and model != "gemini-decision-1") else self.model
+        payload: dict[str, Any] = {
+            "model": use_model,
+            "state": state_text or "state",
+            "questions": q_dict,
+        }
+        if images:
+            payload["images"] = images
+        raw = _http_json(self.endpoint_url, payload=payload, timeout_sec=self.timeout_sec)
+        if "error" in raw:
+            raise RuntimeError(f"SystemOne error from {self.endpoint_url}: {raw['error']}")
+        raw_answers = raw.get("answers") or {}
+        answers = {}
+        for k, v in raw_answers.items():
+            if not isinstance(v, dict):
+                answers[k] = SimpleNamespace(type="choice", choice=str(v), confidence=1.0, probabilities={})
+                continue
+            item = dict(v)
+            if "confidence" not in item:
+                if "noul" in item:
+                    p = float(item["noul"])
+                    item["confidence"] = max(p, 1.0 - p)
+                elif isinstance(item.get("probabilities"), dict) and item["probabilities"]:
+                    item["confidence"] = max(float(x) for x in item["probabilities"].values())
+                else:
+                    item["confidence"] = 1.0
+            answers[k] = SimpleNamespace(**item)
+        return SimpleNamespace(answers=answers, usage=raw.get("usage"))
+
+
+class OpenAICompatDecisionClient:
+    """Adapter exposing `.decisions.create(...)` over OpenAI-compatible `/v1/chat/completions` VLMs (LM Studio, etc.)."""
+
+    supports_resolution = False
+
+    def __init__(self, base_url: str = "http://127.0.0.1:1234/v1", model: str = "", timeout_ms: int = 45000, api_key: str = ""):
+        base = base_url.rstrip("/")
+        self.endpoint_url = base if base.endswith("/chat/completions") else (
+            f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
+        )
+        self.model = model
+        self.timeout_sec = max(2.0, timeout_ms / 1000.0)
+        self.api_key = api_key
+        self.decisions = self
+
+    def create(self, model: str | None = None, input: Any = "", questions: dict[str, Any] | None = None) -> Any:
+        images, state_text = _extract_images_and_state(input)
+        q_dict = dict(questions or {})
+        use_model = model if (model and model != "gemini-decision-1") else self.model
+
+        # Build concise schema instructions + JSON schema for structured choice outputs
+        q_lines: list[str] = []
+        props: dict[str, Any] = {}
+        required: list[str] = []
+        for qk, qspec in q_dict.items():
+            qtype = qspec.get("type", "choice")
+            instr = qspec.get("instructions", "")
+            crit = qspec.get("criteria") or {}
+            if qtype == "choice" and isinstance(crit, dict) and crit:
+                opts = list(crit.keys())
+                props[qk] = {"type": "string", "enum": opts}
+                crit_preview = ", ".join(f"{k}={v}" for k, v in list(crit.items())[:20])
+                if len(crit) > 20:
+                    crit_preview += f", ... ({len(crit)} total options matching image boxes)"
+                q_lines.append(f"- {qk} (one of {opts[0]}..{opts[-1]}): {instr} | {crit_preview}")
+            elif qtype == "noul":
+                props[qk] = {"type": "number"}
+                q_lines.append(f"- {qk} (0.0..1.0): {instr}")
+            else:
+                props[qk] = {"type": "string"}
+                q_lines.append(f"- {qk}: {instr}")
+            required.append(qk)
+        props["confidence"] = {"type": "number"}
+        required.append("confidence")
+
+        full_text = (
+            f"{state_text}\n\n[OUTPUT_QUESTIONS]\nAnswer EVERY key strictly as valid JSON matching the schema:\n"
+            + "\n".join(q_lines)
+        )
+        content: list[dict[str, Any]] = [{"type": "image_url", "image_url": {"url": u}} for u in images]
+        content.append({"type": "text", "text": full_text})
+
+        payload: dict[str, Any] = {
+            "model": use_model,
+            "temperature": 0.0,
+            "max_tokens": 512,
+            "messages": [{"role": "user", "content": content}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "hdc_decision",
+                    "strict": True,
+                    "schema": {"type": "object", "properties": props, "required": required, "additionalProperties": False},
+                },
+            },
+        }
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else None
+        raw = _http_json(self.endpoint_url, payload=payload, timeout_sec=self.timeout_sec, headers=headers)
+        msg_text = str(((raw.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+        msg_text = re.sub(r"<think>.*?</think>", "", msg_text, flags=re.DOTALL).strip()
+        m = re.search(r"\{.*\}", msg_text, flags=re.DOTALL)
+        parsed = json.loads(m.group(0) if m else msg_text)
+        conf = float(parsed.get("confidence", 0.85) or 0.85)
+        answers = {}
+        for qk, qspec in q_dict.items():
+            qtype = qspec.get("type", "choice")
+            val = parsed.get(qk)
+            if qtype == "noul":
+                p = float(val if val is not None else 0.5)
+                answers[qk] = SimpleNamespace(type="noul", noul=p, confidence=max(p, 1.0 - p))
+            else:
+                crit = qspec.get("criteria") or {}
+                choice = str(val or (next(iter(crit), "none") if isinstance(crit, dict) else ""))
+                answers[qk] = SimpleNamespace(type="choice", choice=choice, confidence=conf, probabilities={choice: conf})
+        return SimpleNamespace(answers=answers, usage=raw.get("usage"))
+
+
+def _probe_http_json(url: str, timeout_sec: float = 1.5) -> dict[str, Any] | None:
+    try:
+        return _http_json(url, payload=None, timeout_sec=timeout_sec)
+    except Exception:
+        return None
+
+
+def _find_lmstudio_d3_assets() -> dict[str, Path] | None:
+    """Locate LM Studio's downloaded `vllm-d3-flash` GGUF + mmproj + bundled `llama-server.exe`."""
+    home = Path.home()
+    models_root = home / ".lmstudio" / "models"
+    backends_root = home / ".lmstudio" / "extensions" / "backends"
+    if not models_root.exists() or not backends_root.exists():
+        return None
+
+    model_gguf: Path | None = None
+    mmproj_gguf: Path | None = None
+    for p in sorted(models_root.rglob("*.gguf")):
+        low = p.name.lower()
+        if "d3" in low and "flash" in low:
+            if "mmproj" in low:
+                mmproj_gguf = p
+            else:
+                model_gguf = p
+    if not model_gguf:
+        return None
+
+    if not mmproj_gguf:
+        for p in sorted(model_gguf.parent.glob("*mmproj*.gguf")):
+            mmproj_gguf = p
+            break
+
+    server_exe: Path | None = None
+    for d in sorted(backends_root.glob("llama.cpp-*"), reverse=True):
+        cand = d / ("llama-server.exe" if os.name == "nt" else "llama-server")
+        if cand.exists():
+            server_exe = cand
+            break
+    if not server_exe:
+        return None
+
+    vendor_dirs = [str(d) for d in sorted((backends_root / "vendor").glob("*cuda*"))] if (backends_root / "vendor").exists() else []
+    return {
+        "model": model_gguf,
+        "mmproj": mmproj_gguf or Path(),
+        "server_exe": server_exe,
+        "vendor_dirs": Path(os.pathsep.join(vendor_dirs)) if vendor_dirs else Path(),
+    }
+
+
+def _ensure_local_systemone_server(systemone_url: str, auto_start: bool = True) -> str:
+    """Verify or auto-launch `llama-server` for LM Studio's `vllm-d3-flash` `/v1/systemone`."""
+    parsed = urlparse(systemone_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 8899
+    health_url = f"{parsed.scheme or 'http'}://{host}:{port}/health"
+    if _probe_http_json(health_url, timeout_sec=1.5):
+        return systemone_url
+
+    if not auto_start or not _is_loopback_url(systemone_url):
+        raise SystemExit(
+            f"SystemOne endpoint {health_url} is not reachable. Start llama-server for vllm-d3-flash or pass --backend lmstudio / gemini."
+        )
+
+    assets = _find_lmstudio_d3_assets()
+    if not assets:
+        raise SystemExit(
+            f"SystemOne endpoint {health_url} is not running and no local vllm-d3-flash GGUF was found under ~/.lmstudio/models."
+        )
+
+    # Free VRAM first if LM Studio GUI currently holds vllm-d3-flash on port 1234
+    lms_models = _probe_http_json("http://127.0.0.1:1234/api/v0/models", timeout_sec=1.5)
+    if lms_models and any(
+        "d3" in str(m.get("id", "")).lower() and m.get("state") == "loaded"
+        for m in (lms_models.get("data") or [])
+    ):
+        lms_exe = Path.home() / ".lmstudio" / "bin" / ("lms.exe" if os.name == "nt" else "lms")
+        if lms_exe.exists():
+            subprocess.run([str(lms_exe), "unload", "--all"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+
+    cmd = [
+        str(assets["server_exe"]),
+        "-m", str(assets["model"]),
+        "--host", host,
+        "--port", str(port),
+        "-np", "1",
+        "-c", "8192",
+        "-b", "6144",
+        "-ub", "6144",
+        "--image-min-tokens", "1024",
+        "-ngl", "99",
+    ]
+    if str(assets["mmproj"]):
+        cmd.extend(["--mmproj", str(assets["mmproj"])])
+
+    env = os.environ.copy()
+    extra_paths = [str(assets["server_exe"].parent)]
+    if str(assets["vendor_dirs"]):
+        extra_paths.insert(0, str(assets["vendor_dirs"]))
+    env["PATH"] = os.pathsep.join(extra_paths) + os.pathsep + env.get("PATH", "")
+
+    print(f"[INIT] Launching local SystemOne server on {host}:{port} for {assets['model'].name}...")
+    popen_kw: dict[str, Any] = {
+        "env": env,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kw["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(cmd, **popen_kw)
+
+    deadline = time.monotonic() + 60.0
+    while time.monotonic() < deadline:
+        if _probe_http_json(health_url, timeout_sec=1.5):
+            return systemone_url
+        time.sleep(0.75)
+    raise SystemExit(f"Timed out waiting for local SystemOne server on {health_url}.")
+
+
+def _create_decision_client(
+    backend: str,
+    model: str,
+    base_url: str,
+    systemone_url: str,
+    timeout_ms: int,
+    auto_start: bool = True,
+) -> tuple[str, Any, str]:
+    """Resolve and warm up the selected decision backend (`gemini`, `systemone`, or `lmstudio`)."""
+    req_backend = (backend or "auto").lower()
+    sys_url = systemone_url or os.environ.get("SYSTEMONE_URL") or "http://127.0.0.1:8899/v1/systemone"
+    lms_url = base_url or os.environ.get("LMSTUDIO_URL") or "http://127.0.0.1:1234/v1"
+
+    chosen = req_backend
+    if req_backend == "auto":
+        parsed_sys = urlparse(sys_url)
+        sys_health = f"{parsed_sys.scheme or 'http'}://{parsed_sys.hostname or '127.0.0.1'}:{parsed_sys.port or 8899}/health"
+        if os.environ.get("SYSTEMONE_URL") or _probe_http_json(sys_health, timeout_sec=1.0):
+            chosen = "systemone"
+        elif base_url or os.environ.get("LMSTUDIO_URL"):
+            chosen = "lmstudio"
+        elif os.environ.get("GEMINI_API_KEY"):
+            chosen = "gemini"
+        else:
+            lms_v0 = _probe_http_json("http://127.0.0.1:1234/api/v0/models", timeout_sec=1.5)
+            loaded_vlms = [
+                m for m in ((lms_v0 or {}).get("data") or [])
+                if m.get("type") == "vlm" and m.get("state") == "loaded"
+            ]
+            if loaded_vlms and not any("d3" in str(m.get("id", "")).lower() for m in loaded_vlms):
+                chosen = "lmstudio"
+            elif _find_lmstudio_d3_assets():
+                chosen = "systemone"
+            elif lms_v0:
+                chosen = "lmstudio"
+            else:
+                chosen = "gemini"
+
+    if chosen == "systemone":
+        _ensure_local_systemone_server(sys_url, auto_start=auto_start)
+        eff_timeout = timeout_ms if timeout_ms > 0 else 45000
+        use_model = model or os.environ.get("HDC_DECISION_MODEL") or "vllm-d3-flash"
+        client = SystemOneDecisionClient(endpoint_url=sys_url, model=use_model, timeout_ms=eff_timeout)
+        return "systemone", client, use_model
+
+    if chosen == "lmstudio":
+        eff_timeout = timeout_ms if timeout_ms > 0 else 45000
+        use_model = model or os.environ.get("HDC_DECISION_MODEL")
+        if not use_model:
+            v0 = _probe_http_json(lms_url.rstrip("/").replace("/v1", "") + "/api/v0/models", timeout_sec=1.5)
+            models = (v0 or {}).get("data") or []
+            # If LM Studio only has a vllm-d3 decision model (no /v1/chat/completions support), promote to systemone
+            if models and all("d3" in str(m.get("id", "")).lower() for m in models if m.get("type") == "vlm"):
+                if _find_lmstudio_d3_assets():
+                    _ensure_local_systemone_server(sys_url, auto_start=auto_start)
+                    return "systemone", SystemOneDecisionClient(endpoint_url=sys_url, model="vllm-d3-flash", timeout_ms=eff_timeout), "vllm-d3-flash"
+            loaded = next((m["id"] for m in models if m.get("type") == "vlm" and m.get("state") == "loaded"), None)
+            any_vlm = next((m["id"] for m in models if m.get("type") == "vlm"), None)
+            use_model = loaded or any_vlm or "default"
+        client = OpenAICompatDecisionClient(
+            base_url=lms_url, model=use_model, timeout_ms=eff_timeout, api_key=os.environ.get("OPENAI_API_KEY", "")
+        )
+        return "lmstudio", client, use_model
+
+    try:
+        from google import genai
+    except ImportError as exc:
+        raise SystemExit("Install google-genai to use Gemini backend: pip install google-genai (or use --backend systemone/lmstudio)") from exc
+    eff_timeout = timeout_ms if timeout_ms > 0 else 12000
+    use_model = model or os.environ.get("HDC_DECISION_MODEL") or "gemini-decision-1"
+    client = genai.Client(http_options={"api_version": "v1beta", "timeout": max(1000, int(eff_timeout))})
+    return "gemini", client, use_model
 
 
 def _decisions_create_with_retry(client: Any, **kwargs: Any) -> tuple[Any, float]:
@@ -232,7 +617,7 @@ def _ask_decision(
 
     return _decisions_create_with_retry(
         client,
-        model="gemini-decision-1",
+        model=getattr(client, "model", "gemini-decision-1"),
         input=input_blocks,
         questions=questions,
     )
@@ -278,10 +663,11 @@ def _decide_with_fallback(
         st, tb = res.answers["screen_state"], res.answers["target_box"]
         print(f"  [AUTO-UIED local] boxes={obs['box_count']} state={st.choice}({st.confidence:.2f}) box={tb.choice}({tb.confidence:.2f})")
 
-    # Re-check once at high resolution only when truly low confidence
-    need_hi = (
-        (st.choice in ("ready_to_act", "blocked_by_popup") or st.choice in extra_names) and tb.confidence < recheck_threshold
-    ) or (st.choice == "goal_reached" and st.confidence < 0.50)
+    # Re-check once at high resolution only when backend supports resolution scaling and confidence is truly low
+    need_hi = getattr(client, "supports_resolution", True) and (
+        ((st.choice in ("ready_to_act", "blocked_by_popup") or st.choice in extra_names) and tb.confidence < recheck_threshold)
+        or (st.choice == "goal_reached" and st.confidence < 0.50)
+    )
     if need_hi:
         res, dec_hi_ms = _ask_decision(
             client, obs, goal, input_text, completed, failed_notes,
@@ -801,7 +1187,7 @@ def _run_task_queue(
 
 
 def main():
-    ap = argparse.ArgumentParser(description="External gemini-decision-1 loop & task-queue runner over HDC-Claw HdcController")
+    ap = argparse.ArgumentParser(description="External multi-backend decision loop & task-queue runner over HDC-Claw HdcController")
     ap.add_argument("--goal", default="", help="Unconditional sequential stage goal (single-task mode)")
     ap.add_argument("--queue", default="", help="Path to JSON task queue file (multi-task background queue mode)")
     ap.add_argument("--wait-event", default="", help="Zero-LLM queue watcher path: exit immediately when a matching queue event occurs")
@@ -822,7 +1208,17 @@ def main():
     ap.add_argument("--safe-handoff", dest="safe_handoff", action="store_true", default=True, help="Default ON: block irreversible commits")
     ap.add_argument("--no-safe-handoff", dest="safe_handoff", action="store_false", help="Allow executing irreversible actions")
     ap.add_argument("--restore-normal", action="store_true", help="Restore power mode 600 / default timeout when queue finishes")
-    ap.add_argument("--timeout-ms", type=int, default=int(os.environ.get("GEMINI_DECISION_TIMEOUT_MS", "12000")), help="Per-request HTTP timeout in milliseconds for gemini-decision-1 (default: 12000)")
+    ap.add_argument(
+        "--backend",
+        choices=["auto", "systemone", "lmstudio", "gemini"],
+        default=os.environ.get("HDC_DECISION_BACKEND", "auto"),
+        help="Decision backend: local `/v1/systemone` (`vllm-d3-flash`), LM Studio VLM (`/v1/chat/completions`), Gemini (`gemini-decision-1`), or `auto`",
+    )
+    ap.add_argument("--model", default=os.environ.get("HDC_DECISION_MODEL", ""), help="Override decision model id (e.g. vllm-d3-flash, gemini-decision-1)")
+    ap.add_argument("--base-url", default="", help="OpenAI-compatible VLM base URL (default: http://127.0.0.1:1234/v1)")
+    ap.add_argument("--systemone-url", default="", help="Local `/v1/systemone` endpoint URL (default: http://127.0.0.1:8899/v1/systemone)")
+    ap.add_argument("--no-auto-start", action="store_true", help="Do not auto-start bundled llama-server for LM Studio vllm-d3-flash GGUF")
+    ap.add_argument("--timeout-ms", type=int, default=int(os.environ.get("GEMINI_DECISION_TIMEOUT_MS", "0")), help="Per-request HTTP timeout in ms (0 = 12000ms Gemini / 45000ms local)")
     ap.add_argument("--log-dir", default="", help="Directory for step screenshots and trace.json")
     args = ap.parse_args()
 
@@ -840,18 +1236,20 @@ def main():
     if not args.queue and not args.goal:
         ap.error("Specify --goal, --queue <tasks.json>, or --wait-event <tasks.json>.")
 
-    try:
-        from google import genai
-    except ImportError as exc:
-        raise SystemExit("Install google-genai to run decision_loop.py: pip install google-genai") from exc
-
     run_root = Path(args.log_dir) if args.log_dir else (Path.home() / ".gemini" / f"hdc_decision_{time.strftime('%Y%m%d_%H%M%S')}")
     run_root.mkdir(parents=True, exist_ok=True)
 
-    client = genai.Client(http_options={"api_version": "v1beta", "timeout": max(1000, int(args.timeout_ms))})
+    active_backend, client, model_name = _create_decision_client(
+        backend=args.backend,
+        model=args.model,
+        base_url=args.base_url,
+        systemone_url=args.systemone_url,
+        timeout_ms=args.timeout_ms,
+        auto_start=not args.no_auto_start,
+    )
     t_w = time.perf_counter()
-    client.decisions.create(model="gemini-decision-1", input="warmup", questions={"q": {"type": "noul", "instructions": "ok?"}})
-    print(f"[INIT] Keep-Alive warmup: {(time.perf_counter()-t_w)*1000:.1f}ms | log_dir={run_root}")
+    client.decisions.create(model=model_name, input="warmup", questions={"q": {"type": "noul", "instructions": "ok?"}})
+    print(f"[INIT] backend={active_backend} model={model_name} warmup={(time.perf_counter()-t_w)*1000:.1f}ms | log_dir={run_root}")
 
     with HdcController(host=args.host or None, port=args.port or None) as ctrl:
         if args.queue:

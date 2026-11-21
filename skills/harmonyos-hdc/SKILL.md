@@ -28,7 +28,11 @@ description: >-
 
 ## 1. Priority 1 — Everyday Default: Delegate Intent to Cerebellum (`scripts/decision_loop.py`)
 
-Requires `GEMINI_API_KEY` + `pip install "hdc-claw[uied]" google-genai`. Defaults to dual `dumpUI + OpenCV UIED`, collision-avoidant `#id` badges, dual-image (`raw + annotated`) inference, `--timeout-ms 12000`, and `--safe-handoff` ON.
+Multi-backend support via `--backend auto|systemone|lmstudio|gemini`:
+- **Local Zero-Key Decision Model (`systemone`, e.g. LM Studio `vllm-d3-flash`)**: auto-detects `http://127.0.0.1:8899/v1/systemone` (or auto-launches LM Studio's downloaded `vllm-d3-flash-GGUF` via bundled `llama-server.exe` with `-ub 6144`); requires zero cloud keys or `google-genai`.
+- **Local LM Studio Chat/Vision VLM (`lmstudio`)**: connects to `http://127.0.0.1:1234/v1` (or `--base-url`) using OpenAI-compatible JSON schema outputs.
+- **Cloud Gemini (`gemini`)**: `gemini-decision-1` (`GEMINI_API_KEY` + `pip install google-genai`).
+All backends use dual `dumpUI + OpenCV UIED` grounding, diagonal-intersection `#id` badges, and dual-image (`raw + annotated`) inputs with `--safe-handoff` ON by default.
 
 - **Single Intent (`--goal`)**:
   ```powershell
