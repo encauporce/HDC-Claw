@@ -55,7 +55,7 @@ Pass inline JSON or a `.json` file path:
 ### `hdc-claw observe`
 Single daemon round-trip capturing compressed JPEG + `dumpLayout` + native/UIED grounding (`#1..#N`).
 - `--preset fast|hd` (`fast`: 720px/q=58; `hd`: 1000px/q=68)
-- `--ground auto|native|uied|off` (`auto`: runs BOTH `dumpLayout` native targets and pure-OpenCV UIED together when `hdc-claw[uied]` is installed, skips top OS status-bar pills, and draws collision-avoidant `#1..#N` badges)
+- `--ground auto|native|uied|yolo|yolo_only|off` (`auto`: runs BOTH `dumpLayout` native targets and pure-OpenCV UIED together when `hdc-claw[uied]` is installed; `yolo`/`yolo_only`: uses optional `hdc-claw[yolo]` OmniParser icon detector; skips top OS status-bar pills and draws adaptive `G_adaptive_clean` `#1..#N` badges)
 - `--out-dir <dir> --step-idx <n> --include-tree --full-res`
 
 ### `hdc-claw step`

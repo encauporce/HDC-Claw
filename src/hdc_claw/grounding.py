@@ -17,8 +17,19 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .ui import parse_bounds
 from .uied_core import extract_uied_boxes, has_uied_deps
+from .yolo_core import extract_yolo_boxes
 
 _SKIP_CONTAINER_TYPES = frozenset({"Web", "__Common__", "NodeContainer", "metaballNode"})
+
+# High-contrast 6-color cycle (outline, badge_fill) to distinguish adjacent/nested boxes
+_ANNOTATION_PALETTE: tuple[tuple[str, str], ...] = (
+    ("#D92D20", "#B42318"),  # red
+    ("#1570EF", "#175CD3"),  # blue
+    ("#039855", "#027A48"),  # green
+    ("#7F56D9", "#6941C6"),  # purple
+    ("#DD6B20", "#C05621"),  # orange
+    ("#0E9384", "#107569"),  # teal
+)
 
 
 def _bounds_tuple(raw_bounds: str) -> tuple[int, int, int, int] | None:
@@ -144,6 +155,31 @@ def _box_iou(a: list[int] | tuple[int, ...], b: list[int] | tuple[int, ...]) -> 
     return inter / max(1, aa + ab - inter)
 
 
+def _merge_visual_boxes(
+    targets: list[dict[str, Any]],
+    visual_targets: list[dict[str, Any]],
+    native_targets: list[dict[str, Any]],
+) -> None:
+    """Append visual boxes not already covered by native accessibility bounds."""
+    for vt in visual_targets:
+        vb = vt["bounds"]
+        if any(_box_iou(vb, nt["bounds"]) > 0.50 for nt in native_targets):
+            continue
+        v_area = max(1, (vb[2] - vb[0]) * (vb[3] - vb[1]))
+        covered_small = any(
+            (
+                max(0, min(vb[2], nt["bounds"][2]) - max(vb[0], nt["bounds"][0]))
+                * max(0, min(vb[3], nt["bounds"][3]) - max(vb[1], nt["bounds"][1]))
+                / v_area
+                >= 0.80
+            )
+            and (nt["bounds"][3] - nt["bounds"][1]) < 240
+            for nt in native_targets
+        )
+        if not covered_small:
+            targets.append(vt)
+
+
 def build_grounding(
     tree: dict | None,
     image_source: bytes | str | Path | None = None,
@@ -158,6 +194,8 @@ def build_grounding(
       - "off": return app metadata & readable_texts only (0 targets)
       - "native": extract clickable targets strictly from `dumpLayout`
       - "uied": force pure-OpenCV UIED fusion (raises if `hdc-claw[uied]` missing)
+      - "yolo": fuse `dumpLayout` native targets with YOLO icon detection (`hdc-claw[yolo]`)
+      - "yolo_only": pure YOLO icon detection without `dumpLayout` tree targets
       - "auto": default dual fusion — run BOTH `dumpLayout` native targets and OpenCV UIED together (if `[uied]` installed)
     """
     t0 = time.perf_counter()
@@ -169,42 +207,37 @@ def build_grounding(
     app_info, blind_rois, native_targets, readable_texts = extract_tree_grounding(tree, pw, ph)
 
     mode = (ground_mode or "auto").lower()
-    if mode not in ("off", "native", "uied", "auto"):
+    if mode not in ("off", "native", "uied", "yolo", "yolo_only", "auto"):
         raise ValueError(f"Unsupported ground_mode: {ground_mode}")
 
     used_uied = False
+    used_yolo = False
     uied_skipped_missing_deps = False
-    targets: list[dict[str, Any]] = [] if mode == "off" else list(native_targets)
+    targets: list[dict[str, Any]] = [] if mode in ("off", "yolo_only") else list(native_targets)
 
     if mode != "off":
+        raw_src: str | bytes | None = (
+            bytes(image_source) if isinstance(image_source, (bytes, bytearray)) else (str(image_source) if image_source is not None else None)
+        )
         need_uied = mode in ("auto", "uied")
-        if need_uied and image_source is not None:
+        if need_uied and raw_src is not None:
             if not has_uied_deps():
                 if mode == "uied":
                     # Let extract_uied_boxes raise its explicit install message
-                    extract_uied_boxes(image_source, pw, ph)
+                    extract_uied_boxes(raw_src, pw, ph)
                 uied_skipped_missing_deps = True
             else:
                 used_uied = True
-                raw_src: str | bytes = bytes(image_source) if isinstance(image_source, (bytes, bytearray)) else str(image_source)
-                uied_targets = extract_uied_boxes(raw_src, pw, ph)
-                for ut in uied_targets:
-                    ub = ut["bounds"]
-                    if any(_box_iou(ub, nt["bounds"]) > 0.50 for nt in native_targets):
-                        continue
-                    u_area = max(1, (ub[2] - ub[0]) * (ub[3] - ub[1]))
-                    covered_small = any(
-                        (
-                            max(0, min(ub[2], nt["bounds"][2]) - max(ub[0], nt["bounds"][0]))
-                            * max(0, min(ub[3], nt["bounds"][3]) - max(ub[1], nt["bounds"][1]))
-                            / u_area
-                            >= 0.80
-                        )
-                        and (nt["bounds"][3] - nt["bounds"][1]) < 240
-                        for nt in native_targets
-                    )
-                    if not covered_small:
-                        targets.append(ut)
+                _merge_visual_boxes(targets, extract_uied_boxes(raw_src, pw, ph), native_targets)
+
+        need_yolo = mode in ("yolo", "yolo_only")
+        if need_yolo and raw_src is not None:
+            used_yolo = True
+            yolo_targets = extract_yolo_boxes(raw_src, pw, ph)
+            if mode == "yolo_only":
+                targets.extend(yolo_targets)
+            else:
+                _merge_visual_boxes(targets, yolo_targets, native_targets)
 
         targets.sort(key=lambda t: (t["bounds"][1] // 30, t["bounds"][0], 0 if t["text"] else 1))
         dedup_targets: list[dict[str, Any]] = []
@@ -222,6 +255,7 @@ def build_grounding(
         "size": [pw, ph],
         "ground_mode": mode,
         "used_uied": used_uied,
+        "used_yolo": used_yolo,
         "uied_missing_deps": uied_skipped_missing_deps,
         "box_count": len(targets),
         "targets": targets,
@@ -265,38 +299,47 @@ def _place_non_overlapping_badge(
     canvas_h: int,
     placed: list[tuple[int, int, int, int]],
 ) -> tuple[int, int, int, int]:
-    """Place a badge at the box's diagonal intersection, sliding inside/along diagonals on overlap."""
-    cx = (px1 + px2) // 2
-    cy = (py1 + py2) // 2
-    bx = cx - bw // 2
-    by = cy - bh // 2
+    """
+    Place badge adaptively (`G_adaptive_clean`):
+      - Large spacious boxes (`box_w >= bw * 2.2` and `box_h >= bh * 1.6`): center on diagonal intersection, sliding on overlap.
+      - Compact/small icons: place cleanly outside corners so internal glyphs remain unobscured.
+    """
     box_w = max(1, px2 - px1)
     box_h = max(1, py2 - py1)
+    raw_candidates: list[tuple[int, int]] = []
 
-    raw_candidates: list[tuple[int, int]] = [(bx, by)]
-
-    # Slide along the two diagonals and horizontally around center before falling back to edges
-    for step in (1, 2, 3, 4):
-        dx = max(4, int(step * max(bw * 0.65, box_w * 0.14)))
-        dy = max(4, int(step * max(bh * 0.75, box_h * 0.14)))
-        for sx in (1, -1):
-            raw_candidates.append((bx + sx * dx, by))
-        for sy in (1, -1):
-            raw_candidates.append((bx, by + sy * dy))
-        for sx in (1, -1):
+    if box_w >= bw * 2.2 and box_h >= bh * 1.6:
+        cx = (px1 + px2) // 2
+        cy = (py1 + py2) // 2
+        bx = cx - bw // 2
+        by = cy - bh // 2
+        raw_candidates.append((bx, by))
+        for step in (1, 2, 3, 4):
+            dx = max(4, int(step * max(bw * 0.65, box_w * 0.14)))
+            dy = max(4, int(step * max(bh * 0.75, box_h * 0.14)))
+            for sx in (1, -1):
+                raw_candidates.append((bx + sx * dx, by))
             for sy in (1, -1):
-                raw_candidates.append((bx + sx * dx, by + sy * dy))
-
-    raw_candidates.extend(
-        [
-            (px1 + 2, py1 + 2),
-            (px2 - bw - 2, py1 + 2),
-            (px1 + 2, py2 - bh - 2),
-            (px2 - bw - 2, py2 - bh - 2),
-            (px1, py1 - bh),
-            (px1, py2),
-        ]
-    )
+                raw_candidates.append((bx, by + sy * dy))
+            for sx in (1, -1):
+                for sy in (1, -1):
+                    raw_candidates.append((bx + sx * dx, by + sy * dy))
+        raw_candidates.extend([(px1 + 2, py1 + 2), (px1, py1 - bh), (px1, py2)])
+    else:
+        raw_candidates.extend(
+            [
+                (px1, py1 - bh - 1),
+                (px1 + 1, py1 + 1),
+                (px2 - bw - 1, py1 - bh - 1),
+                (px1, py2 + 1),
+                (px2 + 2, (py1 + py2 - bh) // 2),
+                (px1 - bw - 2, (py1 + py2 - bh) // 2),
+                (px2 - bw - 1, py2 - bh - 1),
+            ]
+        )
+        for step in (1, 2, 3):
+            raw_candidates.append((px1 + step * (bw + 3), py1 - bh - 1))
+            raw_candidates.append((px1 - step * (bw + 3), py1 - bh - 1))
 
     best_rect: tuple[int, int, int, int] | None = None
     best_overlap = 1 << 60
@@ -323,7 +366,7 @@ def annotate_grounding_bytes(
     logical_h: int,
     quality: int = 85,
 ) -> bytes:
-    """Draw `#id` boxes (blue=native, green=uied) with diagonals and centered crisp badges."""
+    """Draw `#id` boxes using `G_adaptive_clean`: 6-color palette, wide-bar diagonals, and adaptive badges."""
     im = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     w, h = im.size
     sx, sy = w / max(1.0, float(logical_w)), h / max(1.0, float(logical_h))
@@ -331,18 +374,17 @@ def annotate_grounding_bytes(
     font = _load_tag_font(w)
 
     scaled_items: list[tuple[int, int, int, int, str, str, str]] = []
-    for t in targets:
+    for idx, t in enumerate(targets):
         x1, y1, x2, y2 = t["bounds"]
         px1, py1 = max(0, min(w - 1, int(x1 * sx))), max(0, min(h - 1, int(y1 * sy)))
         px2, py2 = max(0, min(w - 1, int(x2 * sx))), max(0, min(h - 1, int(y2 * sy)))
         if px2 <= px1 or py2 <= py1:
             continue
-        is_native = t.get("source") == "native"
-        line_col = "#0066FF" if is_native else "#009944"
-        fill_col = "#0044CC" if is_native else "#007A33"
+        line_col, fill_col = _ANNOTATION_PALETTE[idx % len(_ANNOTATION_PALETTE)]
         draw.rectangle([px1, py1, px2, py2], outline=line_col, width=2)
-        draw.line([(px1, py1), (px2, py2)], fill=line_col, width=1)
-        draw.line([(px1, py2), (px2, py1)], fill=line_col, width=1)
+        if (px2 - px1) >= 180 and (py2 - py1) <= 95:
+            draw.line([(px1, py1), (px2, py2)], fill=line_col, width=1)
+            draw.line([(px1, py2), (px2, py1)], fill=line_col, width=1)
         scaled_items.append((px1, py1, px2, py2, f"#{t['id']}", line_col, fill_col))
 
     placed_badges: list[tuple[int, int, int, int]] = []

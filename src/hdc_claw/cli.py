@@ -1231,9 +1231,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_obs.add_argument("--preset", choices=["fast", "hd"], default="fast", help="Screenshot preset (default: fast)")
     p_obs.add_argument(
         "--ground",
-        choices=["auto", "native", "uied", "off"],
+        choices=["auto", "native", "uied", "yolo", "yolo_only", "off"],
         default="auto",
-        help="Grounding mode: auto (native + UIED fallback), native, uied (force OpenCV), or off",
+        help="Grounding mode: auto (native + UIED fallback), native, uied (force OpenCV), yolo (native + YOLO), yolo_only, or off",
     )
     p_obs.add_argument("--out-dir", help="Optional directory to save step screen/annotated images")
     p_obs.add_argument("--stem", help="Optional filename stem")
@@ -1279,7 +1279,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_step.add_argument("--engine", choices=["uinput", "uitest"], default="uinput")
     p_step.add_argument("--observe-after", action="store_true", help="Capture fresh `observe` right after action")
     p_step.add_argument("--preset", choices=["fast", "hd"], default="fast")
-    p_step.add_argument("--ground", choices=["auto", "native", "uied", "off"], default="auto")
+    p_step.add_argument("--ground", choices=["auto", "native", "uied", "yolo", "yolo_only", "off"], default="auto")
     p_step.add_argument("--out-dir", help="Optional directory for --observe-after artifacts")
     p_step.add_argument("--output", help="Optional output JSON file path")
     p_step.set_defaults(func=cmd_step)

@@ -763,6 +763,53 @@ class TestV5Features(unittest.TestCase):
             self.assertEqual(calls, 1)
             self.assertEqual(call_counter["n"], 1)
 
+    def test_adaptive_clean_badges_and_yolo_grounding_modes(self):
+        import os
+        from unittest import mock
+        from hdc_claw.grounding import _place_non_overlapping_badge
+        from hdc_claw.yolo_core import resolve_yolo_model_path
+
+        # Small 24x24 icon should get an outside-corner badge instead of covering its center
+        small_badge = _place_non_overlapping_badge(300, 300, 324, 324, 34, 22, 720, 1560, [])
+        self.assertLessEqual(small_badge[3], 300)
+
+        # Spacious 300x100 bar should get a centered badge
+        big_badge = _place_non_overlapping_badge(100, 400, 400, 500, 34, 22, 720, 1560, [])
+        bc_x = (big_badge[0] + big_badge[2]) // 2
+        bc_y = (big_badge[1] + big_badge[3]) // 2
+        self.assertTrue(220 <= bc_x <= 280 and 430 <= bc_y <= 470)
+
+        jpg = _make_canvas_bytes(720, 1560)
+        tree = {
+            "attributes": {"bounds": "[0,0][720,1560]", "bundleName": "com.test.app"},
+            "children": [
+                {
+                    "attributes": {"type": "Button", "clickable": "true", "enabled": "true", "text": "搜索", "bounds": "[40,120][680,190]"},
+                    "children": [],
+                }
+            ],
+        }
+        fake_yolo = [
+            {"bounds": [42, 122, 678, 188], "type": "yolo", "text": "", "source": "yolo", "confidence": 0.9},
+            {"bounds": [640, 240, 680, 280], "type": "yolo", "text": "", "source": "yolo", "confidence": 0.85},
+        ]
+        with mock.patch("hdc_claw.grounding.extract_yolo_boxes", return_value=fake_yolo):
+            r_yolo = build_grounding(tree, jpg, ground_mode="yolo")
+            self.assertTrue(r_yolo["used_yolo"])
+            self.assertFalse(r_yolo["used_uied"])
+            self.assertEqual(r_yolo["box_count"], 2)  # duplicate over native skipped, extra icon kept
+
+            r_only = build_grounding(tree, jpg, ground_mode="yolo_only")
+            self.assertTrue(r_only["used_yolo"])
+            self.assertEqual(r_only["box_count"], 2)
+            self.assertTrue(all(t["source"] == "yolo" for t in r_only["targets"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_pt = Path(tmp) / "custom_icon.pt"
+            fake_pt.write_bytes(b"pt")
+            with mock.patch.dict(os.environ, {"HDC_YOLO_MODEL": str(fake_pt)}):
+                self.assertEqual(resolve_yolo_model_path(), fake_pt)
+
 
 if __name__ == "__main__":
     unittest.main()

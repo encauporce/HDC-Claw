@@ -650,8 +650,11 @@ def _decide_with_fallback(
     extra_names = {ea["name"] for ea in extra_actions}
 
     # If native dumpLayout missed the box, re-ground LOCALLY using pure-OpenCV UIED (0 HDC calls)
-    if not obs.get("used_uied") and (st.choice in ("ready_to_act", "blocked_by_popup") or st.choice in extra_names) and (
-        tb.choice == "none" or tb.confidence < conf_threshold
+    if (
+        not obs.get("used_uied")
+        and not obs.get("used_yolo")
+        and (st.choice in ("ready_to_act", "blocked_by_popup") or st.choice in extra_names)
+        and (tb.choice == "none" or tb.confidence < conf_threshold)
     ):
         obs = ctrl.reground(obs, ground="uied", out_dir=out_dir, step_idx=step_idx)
         res, dec2_ms = _ask_decision(
@@ -721,6 +724,7 @@ def _execute_decision_task(
     app = str(task.get("app") or "")
     ability = str(task.get("ability") or "")
     preset = str(task.get("preset") or "fast")
+    ground_mode = str(task.get("ground") or "auto")
     max_steps = int(task.get("max_steps") or 8)
     forbid_terms = list(task.get("forbid") or [])
     extra_actions = _load_extra_actions(task.get("extra_actions"))
@@ -744,7 +748,7 @@ def _execute_decision_task(
             {"action": "launch", "app": app, "ability": ability or None, "wait_after": 1.6},
             observe_after=True,
             preset=preset,
-            ground="auto",
+            ground=ground_mode,
             out_dir=run_root,
             step_idx=1,
         )
@@ -754,7 +758,7 @@ def _execute_decision_task(
 
     for step_idx in range(1, max_steps + 1):
         if obs is None:
-            obs = ctrl.observe(preset=preset, ground="auto", out_dir=run_root, step_idx=step_idx)
+            obs = ctrl.observe(preset=preset, ground=ground_mode, out_dir=run_root, step_idx=step_idx)
         final_obs = obs
         screen_path = obs["screenshot_path"]
 
@@ -895,7 +899,7 @@ def _execute_decision_task(
             spec,
             observe_after=True,
             preset=preset,
-            ground="auto",
+            ground=ground_mode,
             out_dir=run_root,
             step_idx=step_idx + 1,
         )
@@ -1201,6 +1205,7 @@ def main():
     ap.add_argument("--host", default=os.environ.get("HDC_HOST", ""))
     ap.add_argument("--port", type=int, default=int(os.environ.get("HDC_PORT", "0")))
     ap.add_argument("--preset", choices=["fast", "hd"], default="fast")
+    ap.add_argument("--ground", choices=["auto", "native", "uied", "yolo", "yolo_only", "off"], default="auto")
     ap.add_argument("--max-steps", type=int, default=8)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--forbid", nargs="*", default=[], help="Disallow tapping targets containing these substrings")
@@ -1271,6 +1276,7 @@ def main():
             "input_text": args.input_text,
             "max_steps": args.max_steps,
             "preset": args.preset,
+            "ground": args.ground,
             "forbid": args.forbid,
             "extra_actions": args.extra_actions,
             "safe_handoff": args.safe_handoff,

@@ -53,7 +53,7 @@ All backends use dual `dumpUI + OpenCV UIED` grounding, diagonal-intersection `#
 Use these directly only when rescuing a stuck Cerebellum stage, handling precision/irreversible/long-page operations, or running without `decision_loop.py`:
 
 1. **Observe Once + Fused Step Loop (`observe` + `step --observe-after`)** — *1 on-device pipeline (`action + settle + snapshot + dumpLayout`)*:
-   - `hdc-claw observe [--preset fast|hd] [--ground auto|native|uied|off]`
+   - `hdc-claw observe [--preset fast|hd] [--ground auto|native|uied|yolo|yolo_only|off]`
    - `hdc-claw step --action tap --target-id 17 [--forbid 确认收货] --observe-after`
    *(Also supports `tap_and_type --target-id N --text ...`, `swipe --direction up|down|left|right`, `key --val Back|Home`, `launch`, `batch`, or `--json '{...}'`.)*
 2. **High-Compression Closed-Loop Combos (`batch` / `input-text` / `tap -F`)**:

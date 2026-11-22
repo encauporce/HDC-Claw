@@ -47,6 +47,9 @@ uied = [
     "opencv-python-headless>=4.8.0",
     "numpy>=1.24.0",
 ]
+yolo = [
+    "ultralytics>=8.0.0",
+]
 
 [project.urls]
 Homepage = "https://github.com/encauporce/HDC-Claw"
