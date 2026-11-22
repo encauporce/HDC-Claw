@@ -536,14 +536,15 @@ def _ask_decision(
         ctx_lines.extend([f"  - {n}" for n in failed_notes[-4:]])
     img_rule = (
         "  - Image 1 is the clean original screen (read tiny prices/icons/text without box occlusion); "
-        "Image 2 overlays non-overlapping #1..#N boxes (blue=dumpUI native, green=OpenCV UIED)."
+        "Image 2 overlays non-overlapping #1..#N multi-color candidate boxes (`G_adaptive_clean`)."
         if has_dual_img
-        else "  - Image shows numbered boxes #1..#N (blue=dumpUI native, green=OpenCV UIED)."
+        else "  - Image shows numbered #1..#N multi-color candidate boxes (`G_adaptive_clean`)."
     )
     ctx_lines.extend(
         [
             "[RULES]",
             img_rule,
+            "  - Pick the tightest box directly on the interactive control (e.g., the specific toggle switch, checkbox, small icon, or button) rather than an enclosing row/card container.",
             "  - Judge ONLY the immediate next single action visible on THIS screen.",
             "  - Choose goal_reached ONLY when the requested target answer/view is ALREADY clearly visible.",
             "  - Choose wait_loading if a skeleton/spinner is loading (especially when top search bar already shows [INPUT_PARAMS]); do NOT re-tap the search bar while results load.",
@@ -583,7 +584,7 @@ def _ask_decision(
         },
         "target_box": {
             "type": "choice",
-            "instructions": "Which numbered box #i should be targeted next (if tapping/typing/custom action)?",
+            "instructions": "Which tightest numbered box #i directly activates the next step (if tapping/typing/custom action)?",
             "criteria": box_criteria,
         },
     }
@@ -1205,7 +1206,7 @@ def main():
     ap.add_argument("--host", default=os.environ.get("HDC_HOST", ""))
     ap.add_argument("--port", type=int, default=int(os.environ.get("HDC_PORT", "0")))
     ap.add_argument("--preset", choices=["fast", "hd"], default="fast")
-    ap.add_argument("--ground", choices=["auto", "native", "uied", "yolo", "yolo_only", "off"], default="auto")
+    ap.add_argument("--ground", choices=["auto", "native", "uied", "yolo", "yolo_only", "yolo_uied", "off"], default="auto")
     ap.add_argument("--max-steps", type=int, default=8)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--forbid", nargs="*", default=[], help="Disallow tapping targets containing these substrings")

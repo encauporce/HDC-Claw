@@ -2,7 +2,7 @@
 Optional YOLO-based Visual UI Grounding Core for HDC-Claw.
 
 Provides lazy-loaded object detection (e.g. OmniParser v2 `icon_detect/model.pt`)
-as a drop-in visual grounding alternative (`ground="yolo" | "yolo_only"`) to `uied_core.py`,
+as a drop-in visual grounding alternative (`ground="yolo" | "yolo_only" | "yolo_uied"`) to `uied_core.py`,
 with zero impact on base `hdc-claw` or `[uied]` installs when `ultralytics` is absent.
 """
 
@@ -72,7 +72,7 @@ def extract_yolo_boxes(
     image_source: str | bytes,
     logical_w: int,
     logical_h: int,
-    conf: float = 0.10,
+    conf: float = 0.03,
     iou: float = 0.15,
     imgsz: int = 1280,
     max_boxes: int = 120,

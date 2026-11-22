@@ -180,6 +180,34 @@ def _merge_visual_boxes(
             targets.append(vt)
 
 
+def _merge_uied_after_yolo(
+    targets: list[dict[str, Any]],
+    uied_targets: list[dict[str, Any]],
+    dedup_iou: float = 0.45,
+    contain_thr: float = 0.60,
+    max_boxes: int = 96,
+) -> None:
+    """Append pure-OpenCV UIED boxes not already covered by native or YOLO targets."""
+    for ut in uied_targets:
+        if len(targets) >= max_boxes:
+            break
+        ub = ut["bounds"]
+        if any(_box_iou(ub, t["bounds"]) > dedup_iou for t in targets):
+            continue
+        u_area = max(1, (ub[2] - ub[0]) * (ub[3] - ub[1]))
+        contained = any(
+            (
+                max(0, min(ub[2], t["bounds"][2]) - max(ub[0], t["bounds"][0]))
+                * max(0, min(ub[3], t["bounds"][3]) - max(ub[1], t["bounds"][1]))
+                / u_area
+            )
+            > contain_thr
+            for t in targets
+        )
+        if not contained:
+            targets.append(ut)
+
+
 def build_grounding(
     tree: dict | None,
     image_source: bytes | str | Path | None = None,
@@ -196,6 +224,7 @@ def build_grounding(
       - "uied": force pure-OpenCV UIED fusion (raises if `hdc-claw[uied]` missing)
       - "yolo": fuse `dumpLayout` native targets with YOLO icon detection (`hdc-claw[yolo]`)
       - "yolo_only": pure YOLO icon detection without `dumpLayout` tree targets
+      - "yolo_uied": fuse `dumpLayout` native targets + YOLO (`conf=0.03`) + OpenCV UIED with >60% containment dedup
       - "auto": default dual fusion — run BOTH `dumpLayout` native targets and OpenCV UIED together (if `[uied]` installed)
     """
     t0 = time.perf_counter()
@@ -207,7 +236,7 @@ def build_grounding(
     app_info, blind_rois, native_targets, readable_texts = extract_tree_grounding(tree, pw, ph)
 
     mode = (ground_mode or "auto").lower()
-    if mode not in ("off", "native", "uied", "yolo", "yolo_only", "auto"):
+    if mode not in ("off", "native", "uied", "yolo", "yolo_only", "yolo_uied", "auto"):
         raise ValueError(f"Unsupported ground_mode: {ground_mode}")
 
     used_uied = False
@@ -219,7 +248,16 @@ def build_grounding(
         raw_src: str | bytes | None = (
             bytes(image_source) if isinstance(image_source, (bytes, bytearray)) else (str(image_source) if image_source is not None else None)
         )
-        need_uied = mode in ("auto", "uied")
+        need_yolo = mode in ("yolo", "yolo_only", "yolo_uied")
+        if need_yolo and raw_src is not None:
+            used_yolo = True
+            yolo_targets = extract_yolo_boxes(raw_src, pw, ph)
+            if mode == "yolo_only":
+                targets.extend(yolo_targets)
+            else:
+                _merge_visual_boxes(targets, yolo_targets, native_targets)
+
+        need_uied = mode in ("auto", "uied", "yolo_uied")
         if need_uied and raw_src is not None:
             if not has_uied_deps():
                 if mode == "uied":
@@ -228,16 +266,11 @@ def build_grounding(
                 uied_skipped_missing_deps = True
             else:
                 used_uied = True
-                _merge_visual_boxes(targets, extract_uied_boxes(raw_src, pw, ph), native_targets)
-
-        need_yolo = mode in ("yolo", "yolo_only")
-        if need_yolo and raw_src is not None:
-            used_yolo = True
-            yolo_targets = extract_yolo_boxes(raw_src, pw, ph)
-            if mode == "yolo_only":
-                targets.extend(yolo_targets)
-            else:
-                _merge_visual_boxes(targets, yolo_targets, native_targets)
+                uied_targets = extract_uied_boxes(raw_src, pw, ph)
+                if mode == "yolo_uied":
+                    _merge_uied_after_yolo(targets, uied_targets)
+                else:
+                    _merge_visual_boxes(targets, uied_targets, native_targets)
 
         targets.sort(key=lambda t: (t["bounds"][1] // 30, t["bounds"][0], 0 if t["text"] else 1))
         dedup_targets: list[dict[str, Any]] = []

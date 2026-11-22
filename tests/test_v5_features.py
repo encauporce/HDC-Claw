@@ -764,10 +764,14 @@ class TestV5Features(unittest.TestCase):
             self.assertEqual(call_counter["n"], 1)
 
     def test_adaptive_clean_badges_and_yolo_grounding_modes(self):
+        import inspect
         import os
         from unittest import mock
         from hdc_claw.grounding import _place_non_overlapping_badge
-        from hdc_claw.yolo_core import resolve_yolo_model_path
+        from hdc_claw.yolo_core import extract_yolo_boxes, resolve_yolo_model_path
+
+        self.assertEqual(inspect.signature(extract_yolo_boxes).parameters["conf"].default, 0.03)
+        self.assertEqual(build_parser().parse_args(["observe", "--ground", "yolo_uied"]).ground, "yolo_uied")
 
         # Small 24x24 icon should get an outside-corner badge instead of covering its center
         small_badge = _place_non_overlapping_badge(300, 300, 324, 324, 34, 22, 720, 1560, [])
@@ -793,6 +797,10 @@ class TestV5Features(unittest.TestCase):
             {"bounds": [42, 122, 678, 188], "type": "yolo", "text": "", "source": "yolo", "confidence": 0.9},
             {"bounds": [640, 240, 680, 280], "type": "yolo", "text": "", "source": "yolo", "confidence": 0.85},
         ]
+        fake_uied = [
+            {"bounds": [60, 135, 160, 175], "type": "uied", "text": "", "source": "uied"},  # >60% inside YOLO/native row -> skipped
+            {"bounds": [50, 600, 360, 650], "type": "uied", "text": "", "source": "uied"},  # pure-text empty row -> kept
+        ]
         with mock.patch("hdc_claw.grounding.extract_yolo_boxes", return_value=fake_yolo):
             r_yolo = build_grounding(tree, jpg, ground_mode="yolo")
             self.assertTrue(r_yolo["used_yolo"])
@@ -803,6 +811,16 @@ class TestV5Features(unittest.TestCase):
             self.assertTrue(r_only["used_yolo"])
             self.assertEqual(r_only["box_count"], 2)
             self.assertTrue(all(t["source"] == "yolo" for t in r_only["targets"]))
+
+            with (
+                mock.patch("hdc_claw.grounding.has_uied_deps", return_value=True),
+                mock.patch("hdc_claw.grounding.extract_uied_boxes", return_value=fake_uied),
+            ):
+                r_yu = build_grounding(None, jpg, ground_mode="yolo_uied")
+                self.assertTrue(r_yu["used_yolo"])
+                self.assertTrue(r_yu["used_uied"])
+                self.assertEqual(r_yu["box_count"], 3)
+                self.assertEqual(sum(1 for t in r_yu["targets"] if t["source"] == "uied"), 1)
 
         with tempfile.TemporaryDirectory() as tmp:
             fake_pt = Path(tmp) / "custom_icon.pt"
