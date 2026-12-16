@@ -3,28 +3,31 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-green.svg)](https://www.python.org/downloads/)
 [![HarmonyOS](https://img.shields.io/badge/HarmonyOS-NEXT%20%2F%206.0-red.svg)](https://developer.huawei.com/consumer/cn/harmonyos/)
+[![Android](https://img.shields.io/badge/Android-Pure--Python%20ADB-3DDC84.svg)](https://developer.android.com/tools/adb)
 [![OpenHarmony](https://img.shields.io/badge/Protocol-OpenHarmony%20HDC-orange.svg)](https://gitee.com/openharmony)
 [![Version: v5.0.0](https://img.shields.io/badge/Version-v5.0.0-brightgreen)](https://github.com/encauporce/HDC-Claw)
 
-**Pure-Python HarmonyOS NEXT / 6.0 HDC Wireless Protocol Client & Model-Agnostic AI Agent Automation Toolkit.**
+**Pure-Python HarmonyOS NEXT / 6.0 (HDC) & Android (ADB) Automation Toolkit, Stateful KV Zero-Box XY Cerebellum, and Multimodal Decision Benchmarks.**
 
-Zero external binaries (`hdc.exe` / DevEco Studio / SDK not required). Zero LLM vendor lock-in inside `src/hdc_claw/`. Native RSA-3072 handshake, persistent keep-alive daemon (`<15ms` latency), kernel-level `/bin/uinput` touch/key injection, **Dual Grounding (`dumpLayout` + offline OpenCV UIED) with Collision-Avoidant `#id` Badges**, **Single-Shot Fused `step --observe-after`**, and a portable `harmonyos-hdc` Agent Skill (`hdc-claw skill install`).
+Zero external binaries (`hdc.exe` / DevEco Studio / SDK not required for HarmonyOS; pure-Python ADB wire protocol client in `src/hdc_claw/adb_core.py`). Zero LLM vendor lock-in inside `src/hdc_claw/`. Native RSA-3072 handshake, persistent keep-alive daemon (`<15ms` latency), kernel-level `/bin/uinput` & ADB input injection, **Dual Grounding (`dumpLayout` / Android XML + OpenCV UIED + YOLO) & Zero-Box 26-Bin XY (`Y→X|Y` + `nbr3`)**, **Stateful 3-Partition KV (`seq 0/1/2`) Cerebellum**, **Single-Shot Fused `step --observe-after`**, and a portable `harmonyos-hdc` Agent Skill (`hdc-claw skill install`).
 
-[中文文档](#中文文档) | [English Documentation](#english-documentation)
+[中文文档](#中文文档) | [English Documentation](#english-documentation) | [Research & Benchmarks](docs/RESEARCH_AND_LESSONS.md)
 
 ---
 
-### 🆕 What's New in v5.0
+### 🆕 What's New
 
+- **Dual-Driver Parity (`hdc` + Pure-Python `adb`)**:
+  - `src/hdc_claw/adb_core.py` speaks the ADB server TCP wire protocol (`127.0.0.1:5037`) directly, translates Android `uiautomator` XML into the unified HarmonyOS layout schema, matches `keep_ms` scroll damping, resolves logical `wm size` cleanly even with `--ground off`, and handles zero-APK Unicode input fallbacks (including Android 10 `rc=0` silent error detection).
+  - Manage multiple devices effortlessly via `--driver hdc|adb`, `--device <name>`, and `hdc-claw config --add-device ...`.
+- **Stateful KV Cerebellum & Zero-Box 26-Bin XY (`skills/harmonyos-hdc/scripts/d3_stateful_server.py`)**:
+  - Dedicated `llama.cpp` ctypes engine (`systemone-kv`) with 3-partition KV cache (`seq 0` append-only clean history with single red-box action markers, `seq 1` ephemeral scoring fork, `seq 2` conditional axis/curation fork), two-stage frame curation (`q_new_useful` + terminal `q_keep_extra`), and **26-bin `A..Z` `nbr3` Zero-Box XY** (`Y→X|Y` conditional localization).
+  - Built-in safety guards: 2-cycle `A->B->A->B` oscillation breaker, vertical scroll ping-pong guard, separate `wait_loading` streak limit, and dual-axis flat-XY confidence handoff.
 - **Model-Agnostic `observe` + Fused `step --observe-after` (`HdcController`)**:
-  - `hdc-claw observe` captures compressed JPEG + `dumpLayout` + numbered targets (`#1..#N`) in a single daemon round-trip.
-  - `hdc-claw step --observe-after` executes **action + settle + next `snapshot_display` + `dumpLayout` in ONE on-device shell pipeline**, cutting closed-loop round-trips in half.
-  - `HdcController.reground()` re-runs UIED/native grounding locally on CPU with **0 device calls**, and `cmd_swipe` / `HdcController.infer_cached_screen_size()` reuse cached resolutions cleanly.
-- **Dual Grounding by Default (`dumpUI + OpenCV UIED`) & Badge Collision Avoidance**:
-  - `ground="auto"` (default) combines ArkUI native clickable/text elements with pure-OpenCV `UIED` visual boxes when `hdc-claw[uied]` is installed (deduplicated via IoU > 0.50), automatically filters top OS status-bar pills (`<= 5%` height), and places `#1..#N` badges with overlap avoidance (`_place_non_overlapping_badge`) and 1px contrast outlines.
-- **Portable Agent Skill (`skills/harmonyos-hdc/`)**:
-  - Install into any agent's skill directory via `hdc-claw skill install [--target <dir>]`.
-  - Includes **optional** `scripts/decision_loop.py` (`gemini-decision-1` Cerebellum) supporting dual-image (`raw + annotated`) inputs, `12s` HTTP timeout + retry, multi-task JSON queues (`--queue tasks.json`), and a **0-LLM** event watcher (`--wait-event tasks.json --on fail|any`) for **Parallel Brain ∥ Cerebellum** execution.
+  - `hdc-claw observe` captures compressed JPEG + UI tree + numbered targets (`#1..#N`) in a single daemon round-trip.
+  - `hdc-claw step --observe-after` executes **action + settle + next screen capture + UI tree** in one pipeline, cutting closed-loop round-trips in half.
+- **Research Archive & Reproducible Benchmarks**:
+  - See [`docs/RESEARCH_AND_LESSONS.md`](docs/RESEARCH_AND_LESSONS.md) for the full 6-track technical exploration archive, 5 real-device failure forensic case studies, and [`benchmarks/`](benchmarks/) for reproducible scripts.
 
 ---
 
@@ -101,9 +104,29 @@ hdc-claw batch --steps '["tap-text 搜索", "wait-text 历史 4.0", "dump-diff"]
 hdc-claw swipe --direction up --keep-ms 220 -F auto
 hdc-claw screen --mode long-snapshot --pages 4 --keep-ms 220
 
-# 4. Change default output dir (defaults to ~/.gemini/)
+# 4. Multi-device profiles (HarmonyOS HDC + Android ADB)
+hdc-claw config --add-device phone --device-driver adb --device-serial 192.168.1.50:5555
+hdc-claw config --add-device matepad --device-driver hdc --device-host 192.168.1.100 --device-port 35429
+hdc-claw --device phone observe --preset fast --ground auto
+
+# 5. Change default output dir (defaults to ~/.gemini/)
 hdc-claw config --output-dir D:\hdc_runs
 ```
+
+---
+
+### 📊 Research & 4-Model Benchmarks
+
+Full technical evolution, abandoned vs adopted explorations, and failure forensics are documented in [**`docs/RESEARCH_AND_LESSONS.md`**](docs/RESEARCH_AND_LESSONS.md) (reproducible scripts in [`benchmarks/`](benchmarks/)).
+
+5-target real UI 26-bin Zero-Box XY benchmark (`720×1558`, `nbr3` interpolation):
+
+| Model / Mode | Mean Pixel Error | Action Acc (`tap`) | Step Latency | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **`gemini-decision-2`** (`1-call Act+Y+X`) | **13.3 px** | 5/5 (`0.82–0.99`) | 869.9 ms avg | Best accuracy (`~$0.00027/step`); keep to 1 current frame + text history |
+| **`vllm-d3-mini-Q4_K_M`** (`2Q X+Y` / Prod `Y→X\|Y`) | 26.0 / 38.4 px | 5/5 | ~590–665 ms | Sweet spot for local Zero-Box 26-bin XY |
+| **`vllm-d3-flash-Q8_0`** (`2Q X+Y` + Stateful KV) | 28.6 px | 5/5 | ~870–979 ms | Best local multi-frame Stateful KV (`3/3` synthetic oracle) |
+| **`LiquidAI/d1-2B-Q8_0`** (`1-call Act+Y+X`) | 59.2 px | 5/5 (`0.51–0.98`) | **227–243 ms** | Non-causal single-`ubatch` (`pos_max=-1`), ultra-fast single-frame router |
 
 ---
 
@@ -222,13 +245,15 @@ hdc-claw skill install --target ~/.codex/skills/harmonyos-hdc
 
 ---
 
-### 🧪 运行单元测试
+### 🧪 运行单元测试与基准脚本
 
-无需连接真机即可运行纯单元测试套件（14 个用例覆盖协议、UI 工具、缓存复用、双通道标框防重叠、融合 `step` 与并行队列唤醒）：
+无需连接真机即可运行纯单元测试套件（**30 个用例**覆盖 HarmonyOS HDC 协议、Android ADB 驱动对等、UI 工具、缓存复用、双通道标框防重叠、`systemone-kv` 3 分区 KV、26 档 Zero-Box XY、震荡熔断与并行队列唤醒）：
 
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+完整技术演进档案、模型架构对比、4 模型 26 档 XY 精度/延迟实测与故障复盘见 [docs/RESEARCH_AND_LESSONS.md](docs/RESEARCH_AND_LESSONS.md)，可复现评测脚本见 [benchmarks/](benchmarks/)。
 
 ---
 
