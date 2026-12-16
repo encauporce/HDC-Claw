@@ -41,9 +41,21 @@ def resolve_vlm_preset(
     return max_w, q
 
 
+def extract_image_payload(raw_bytes: bytes) -> bytes:
+    """Extract raw PNG or JPEG payload, stripping any leading transport/stdout noise."""
+    png_soi = raw_bytes.find(b"\x89PNG\r\n\x1a\n")
+    jpeg_soi = raw_bytes.find(b"\xff\xd8\xff")
+    if jpeg_soi < 0:
+        jpeg_soi = raw_bytes.find(b"\xff\xd8")
+    if png_soi >= 0 and (jpeg_soi < 0 or png_soi <= jpeg_soi):
+        return raw_bytes[png_soi:]
+    if jpeg_soi >= 0:
+        return raw_bytes[jpeg_soi:]
+    return raw_bytes
+
+
 def extract_jpeg_payload(raw_bytes: bytes) -> bytes:
-    soi = raw_bytes.find(b"\xff\xd8")
-    return raw_bytes[soi:] if soi >= 0 else raw_bytes
+    return extract_image_payload(raw_bytes)
 
 
 def compress_image_bytes(
@@ -52,12 +64,12 @@ def compress_image_bytes(
     max_width: int | None = None,
     fmt: str = "JPEG",
 ) -> tuple[bytes, int, int, int]:
-    jpeg_bytes = extract_jpeg_payload(raw_bytes)
-    raw_len = len(jpeg_bytes)
+    img_bytes = extract_image_payload(raw_bytes)
+    raw_len = len(img_bytes)
     if Image is None:
-        return jpeg_bytes, 0, 0, raw_len
+        return img_bytes, 0, 0, raw_len
 
-    im = Image.open(io.BytesIO(jpeg_bytes))
+    im = Image.open(io.BytesIO(img_bytes))
     if im.mode != "RGB":
         im = im.convert("RGB")
     w, h = im.size
@@ -70,6 +82,8 @@ def compress_image_bytes(
     if fmt.upper() == "WEBP":
         im.save(buf, format="WEBP", quality=quality, method=4)
     else:
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("RGB")
         im.save(
             buf,
             format="JPEG",
@@ -267,33 +281,50 @@ def run_long_screen(
         raise RuntimeError("Pillow (PIL) is required for long-screen stitching and slicing.")
     _, resolved_quality = resolve_vlm_preset(preset, quality=quality)
 
+    platform = getattr(sess, "platform", "hdc")
     frames: list["Image.Image"] = []
     for page_idx in range(max_pages):
-        if page_idx == 0:
-            sh_cmd = (
-                "rm -f /data/local/tmp/hdc_long.jpeg; "
-                "snapshot_display -f /data/local/tmp/hdc_long.jpeg >/dev/null 2>&1 "
-                "&& cat /data/local/tmp/hdc_long.jpeg"
-            )
+        if platform == "adb":
+            if page_idx > 0:
+                scroll_cmd = build_scroll_shell_cmd(
+                    scroll_x,
+                    start_y,
+                    end_y,
+                    duration_ms=duration_ms,
+                    keep_ms=keep_ms,
+                    scroll_engine=scroll_engine,
+                    platform="adb",
+                )
+                sess.run_shell(scroll_cmd, timeout=15.0)
+                if settle_sec > 0:
+                    time.sleep(settle_sec)
+            raw_bytes = sess.capture_screenshot_bytes(keep_temp=False)
         else:
-            scroll_cmd = build_scroll_shell_cmd(
-                scroll_x,
-                start_y,
-                end_y,
-                duration_ms=duration_ms,
-                keep_ms=keep_ms,
-                scroll_engine=scroll_engine,
-            )
-            sh_cmd = (
-                f"{scroll_cmd} >/dev/null 2>&1; "
-                f"sleep {settle_sec:.2f}; "
-                "rm -f /data/local/tmp/hdc_long.jpeg; "
-                "snapshot_display -f /data/local/tmp/hdc_long.jpeg >/dev/null 2>&1 "
-                "&& cat /data/local/tmp/hdc_long.jpeg"
-            )
-        raw_bytes = sess.run_shell_bytes(sh_cmd, timeout=15.0)
-        jpeg_bytes = extract_jpeg_payload(raw_bytes)
-        im = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+            if page_idx == 0:
+                sh_cmd = (
+                    "rm -f /data/local/tmp/hdc_long.jpeg; "
+                    "snapshot_display -f /data/local/tmp/hdc_long.jpeg >/dev/null 2>&1 "
+                    "&& cat /data/local/tmp/hdc_long.jpeg"
+                )
+            else:
+                scroll_cmd = build_scroll_shell_cmd(
+                    scroll_x,
+                    start_y,
+                    end_y,
+                    duration_ms=duration_ms,
+                    keep_ms=keep_ms,
+                    scroll_engine=scroll_engine,
+                )
+                sh_cmd = (
+                    f"{scroll_cmd} >/dev/null 2>&1; "
+                    f"sleep {settle_sec:.2f}; "
+                    "rm -f /data/local/tmp/hdc_long.jpeg; "
+                    "snapshot_display -f /data/local/tmp/hdc_long.jpeg >/dev/null 2>&1 "
+                    "&& cat /data/local/tmp/hdc_long.jpeg"
+                )
+            raw_bytes = sess.run_shell_bytes(sh_cmd, timeout=15.0)
+        img_bytes = extract_image_payload(raw_bytes)
+        im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
         if frames:
             delta_y, is_bottom = _compute_scroll_offset(frames[-1], im)
             if is_bottom or delta_y <= 0:

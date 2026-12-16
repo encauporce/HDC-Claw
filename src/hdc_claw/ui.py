@@ -74,8 +74,32 @@ KNOWN_APPS = {
     "电子邮件": ("com.huawei.hmos.email", "MainAbility"),
     "邮箱": ("com.huawei.hmos.email", "MainAbility"),
     "email": ("com.huawei.hmos.email", "MainAbility"),
-    "淘宝": ("com.taobao.taobao", "MainAbility"),
-    "taobao": ("com.taobao.taobao", "MainAbility"),
+    "淘宝": ("com.taobao.taobao4hmos", ""),
+    "taobao": ("com.taobao.taobao4hmos", ""),
+    "微信": ("com.tencent.wechat", ""),
+    "wechat": ("com.tencent.wechat", ""),
+    "weixin": ("com.tencent.wechat", ""),
+    "qq": ("com.tencent.mqq", ""),
+    "腾讯会议": ("com.tencent.meeting.app", ""),
+    "微信读书": ("com.tencent.weread.hmos", ""),
+    "支付宝": ("com.alipay.mobile.client", ""),
+    "alipay": ("com.alipay.mobile.client", ""),
+    "京东": ("com.jd.hm.mall", ""),
+    "jd": ("com.jd.hm.mall", ""),
+    "拼多多": ("com.xunmeng.pinduoduo.hos", ""),
+    "pdd": ("com.xunmeng.pinduoduo.hos", ""),
+    "抖音": ("com.ss.hm.ugc.aweme", ""),
+    "douyin": ("com.ss.hm.ugc.aweme", ""),
+    "小红书": ("com.xingin.xhs_hos", ""),
+    "xhs": ("com.xingin.xhs_hos", ""),
+    "哔哩哔哩": ("yylx.danmaku.bili", ""),
+    "b站": ("yylx.danmaku.bili", ""),
+    "bilibili": ("yylx.danmaku.bili", ""),
+    "美团": ("com.sankuai.hmeituan", ""),
+    "meituan": ("com.sankuai.hmeituan", ""),
+    "高德地图": ("com.amap.hmapp", ""),
+    "高德": ("com.amap.hmapp", ""),
+    "amap": ("com.amap.hmapp", ""),
 }
 
 
@@ -88,8 +112,16 @@ def load_ui_cache() -> dict | None:
     return None
 
 
-def save_ui_cache(host: str, port: int, tree: dict, scene: dict, elements: list):
+def save_ui_cache(
+    host: str,
+    port: int | str,
+    tree: dict,
+    scene: dict,
+    elements: list,
+    serial: str | None = None,
+):
     try:
+        safe_port = port if isinstance(port, int) else str(port)
         UI_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
         UI_CACHE_PATH.write_text(
             json.dumps(
@@ -97,7 +129,8 @@ def save_ui_cache(host: str, port: int, tree: dict, scene: dict, elements: list)
                     "timestamp": time.time(),
                     "valid": True,
                     "host": host,
-                    "port": port,
+                    "port": safe_port,
+                    "serial": serial,
                     "scene": scene,
                     "elements": elements,
                     "tree": tree,
@@ -321,6 +354,8 @@ def resolve_element_from_cache_or_dump(
             cache
             and cache.get("valid")
             and cache.get("host") == sess.host
+            and cache.get("port") == getattr(sess, "port", cache.get("port"))
+            and cache.get("serial") == getattr(sess, "serial", None)
             and (time.time() - cache.get("timestamp", 0)) <= max_cache_age
             and cache.get("tree")
         ):
@@ -337,9 +372,9 @@ def resolve_element_from_cache_or_dump(
                 return matches[idx], comp_els, sc, True
 
     # Cache miss or stale: perform fresh dump
-    tree = sess.dump_ui_tree()
+    tree = sess.dump_ui_tree() or {"attributes": {}, "children": []}
     sc, comp_els = analyze_and_flatten_ui(tree, compact=True)
-    save_ui_cache(sess.host, sess.port, tree, sc, comp_els)
+    save_ui_cache(sess.host, sess.port, tree, sc, comp_els, serial=getattr(sess, "serial", None))
     _, all_els = analyze_and_flatten_ui(tree, compact=False, include_statusbar=True)
     if text_query or key_query:
         matches = find_matching_elements(all_els, text_query=text_query, key_query=key_query)
@@ -356,7 +391,17 @@ def resolve_element_from_cache_or_dump(
     return matches[idx], comp_els, sc, False
 
 
-def build_tap_shell_cmd(cx: int, cy: int, action: str = "click", engine: str = "uinput") -> str:
+def build_tap_shell_cmd(
+    cx: int,
+    cy: int,
+    action: str = "click",
+    engine: str = "uinput",
+    platform: str = "hdc",
+) -> str:
+    if platform == "adb":
+        from .adb_core import build_adb_tap_cmd
+
+        return build_adb_tap_cmd(cx, cy, action=action)
     if engine == "uinput":
         if action == "click":
             return f"uinput -T -c {cx} {cy} 10"
@@ -380,7 +425,12 @@ def build_swipe_shell_cmd(
     duration_ms: int = 400,
     keep_ms: int = 0,
     engine: str = "uinput",
+    platform: str = "hdc",
 ) -> str:
+    if platform == "adb":
+        from .adb_core import build_adb_swipe_cmd
+
+        return build_adb_swipe_cmd(x1, y1, x2, y2, duration_ms=duration_ms, keep_ms=keep_ms)
     if engine == "uinput":
         if keep_ms > 0:
             return f"uinput -T -m {x1} {y1} {x2} {y2} -k {keep_ms} {duration_ms}"
@@ -389,12 +439,13 @@ def build_swipe_shell_cmd(
 
 
 def build_scroll_shell_cmd(
-    scroll_x: int = 1400,
+    scroll_x: int = 450,
     start_y: int = 1420,
     end_y: int = 520,
     duration_ms: int = 450,
     keep_ms: int = 220,
     scroll_engine: str = "touch-hold",
+    platform: str = "hdc",
 ) -> str:
     """
     Zero-inertia scroll command generator.
@@ -402,6 +453,12 @@ def build_scroll_shell_cmd(
       before release, completely killing inertial fling in Taobao and waterfall lists.
     - 'wheel': uses `uinput -M -m x y -s -8` mouse wheel discrete scroll.
     """
+    if platform == "adb":
+        from .adb_core import build_adb_scroll_cmd
+
+        return build_adb_scroll_cmd(
+            scroll_x=scroll_x, start_y=start_y, end_y=end_y, duration_ms=duration_ms, keep_ms=keep_ms
+        )
     if scroll_engine == "wheel":
         mid_y = (start_y + end_y) // 2
         return f"uinput -M -m {scroll_x} {mid_y} -s -8"
@@ -410,7 +467,15 @@ def build_scroll_shell_cmd(
     )
 
 
-def build_key_shell_cmd(key_val: str | int, engine: str = "uinput") -> str:
+def build_key_shell_cmd(
+    key_val: str | int,
+    engine: str = "uinput",
+    platform: str = "hdc",
+) -> str:
+    if platform == "adb":
+        from .adb_core import build_adb_key_cmd
+
+        return build_adb_key_cmd(key_val)
     s_val = str(key_val).strip()
     low = s_val.lower()
     # HarmonyOS system Back/Home via uitest dispatches reliably to ArkUI/WebView windows
@@ -439,8 +504,20 @@ def build_input_text_shell_cmd(
     submit: bool = False,
     hide_keyboard: bool = False,
     engine: str = "uinput",
+    platform: str = "hdc",
 ) -> str:
     """Build single shell pipeline to focus, select-all/delete existing text, inject UTF-8 text, and submit."""
+    if platform == "adb":
+        from .adb_core import build_adb_input_text_cmd
+
+        return build_adb_input_text_cmd(
+            x,
+            y,
+            text,
+            clear_first=clear_first,
+            submit=submit,
+            hide_keyboard=hide_keyboard,
+        )
     cmds = []
     if clear_first:
         cmds.append(
@@ -450,7 +527,7 @@ def build_input_text_shell_cmd(
         )
     cmds.append(build_base64_input_cmd(x, y, text))
     if submit:
-        cmds.append("sleep 0.15; " + build_key_shell_cmd(2054, engine=engine))
+        cmds.append("sleep 0.15; " + build_key_shell_cmd("Enter", engine=engine))
     if hide_keyboard:
         cmds.append("sleep 0.15; " + build_key_shell_cmd("Back", engine=engine))
     return "; ".join(cmds)
@@ -547,6 +624,14 @@ def capture_screenshot_bytes(
     keep_temp: bool = False,
     temp_path: str = "/data/local/tmp/hdc_snap.jpeg",
 ) -> bytes:
+    sess_cap = getattr(sess, "capture_screenshot_bytes", None)
+    if callable(sess_cap):
+        return sess_cap(
+            action_cmd=action_cmd,
+            wait_after=wait_after,
+            keep_temp=keep_temp,
+            temp_path=temp_path if getattr(sess, "platform", "hdc") == "hdc" else "/data/local/tmp/hdc_snap.png",
+        )
     parts = []
     if action_cmd:
         parts.append(f"({action_cmd}) >/dev/null 2>&1")
@@ -566,6 +651,9 @@ def _capture_screen_and_tree(
     keep_temp: bool = False,
 ) -> tuple[bytes, dict | None]:
     """One on-device pipeline: action → settle → snapshot_display → dumpLayout."""
+    sess_both = getattr(sess, "capture_screen_and_tree", None)
+    if callable(sess_both):
+        return sess_both(action_cmd=action_cmd, wait_after=wait_after, keep_temp=keep_temp)
     parts = []
     if action_cmd:
         parts.append(f"({action_cmd}) >/dev/null 2>&1")
@@ -588,10 +676,10 @@ def _capture_screen_and_tree(
 def _image_size(raw_bytes: bytes) -> tuple[int, int]:
     if Image is None:
         return (0, 0)
-    from .vision import extract_jpeg_payload
+    from .vision import extract_image_payload
 
     try:
-        with Image.open(io.BytesIO(extract_jpeg_payload(raw_bytes))) as im:
+        with Image.open(io.BytesIO(extract_image_payload(raw_bytes))) as im:
             return im.size
     except Exception:
         return (0, 0)
@@ -681,10 +769,10 @@ def _crop_screenshot_bytes(
 ) -> tuple[bytes, tuple[int, int], tuple[int, int]]:
     if Image is None:
         raise RuntimeError("Pillow (PIL) is required for -F crop.")
-    from .vision import extract_jpeg_payload
+    from .vision import extract_image_payload
 
-    jpeg = extract_jpeg_payload(raw_bytes)
-    im = Image.open(io.BytesIO(jpeg)).convert("RGB")
+    img_bytes = extract_image_payload(raw_bytes)
+    im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
     x1 = max(0, int(bounds["x1"]) - pad)
     y1 = max(0, int(bounds["y1"]) - pad)
     x2 = min(im.width, int(bounds["x2"]) + pad)
@@ -732,7 +820,7 @@ def _finalize_feedback_image(
     from .vision import compress_image_bytes, resolve_vlm_preset
 
     if not jpeg_bytes:
-        fb["screenshot_error"] = "snapshot_display returned no JPEG"
+        fb["screenshot_error"] = "screenshot capture returned no image data"
         return
     native_wh = _image_size(jpeg_bytes)
     max_w, quality = resolve_vlm_preset(preset)
@@ -796,17 +884,17 @@ def execute_action_with_feedback(
     if feedback_mode in ("diff", "summary", "full"):
         tree = sess.dump_ui_tree(
             prefix_cmd=action_shell_cmd, settle_sec=wait_after, keep_temp=keep_device_temp
-        )
+        ) or {"attributes": {}, "children": []}
         after_scene, after_elements = analyze_and_flatten_ui(tree, compact=True)
 
         # Optional adaptive settle: if wait_change is set and screen hasn't changed yet, wait 0.45s more once
         if wait_change and before_elements:
             diff_check = compute_ui_diff(before_scene, before_elements, after_scene, after_elements)
             if not diff_check["scene_changed"]:
-                tree = sess.dump_ui_tree(prefix_cmd=None, settle_sec=0.45, keep_temp=keep_device_temp)
+                tree = sess.dump_ui_tree(prefix_cmd=None, settle_sec=0.45, keep_temp=keep_device_temp) or {"attributes": {}, "children": []}
                 after_scene, after_elements = analyze_and_flatten_ui(tree, compact=True)
 
-        save_ui_cache(sess.host, sess.port, tree, after_scene, after_elements)
+        save_ui_cache(sess.host, sess.port, tree, after_scene, after_elements, serial=getattr(sess, "serial", None))
 
         if feedback_mode == "diff":
             fb = compute_ui_diff(before_scene, before_elements, after_scene, after_elements)
@@ -839,7 +927,7 @@ def execute_action_with_feedback(
                         prefix_cmd=None, settle_sec=0.45, keep_temp=keep_device_temp
                     )
                     after_scene, after_elements = analyze_and_flatten_ui(tree, compact=True)
-            save_ui_cache(sess.host, sess.port, tree, after_scene, after_elements)
+            save_ui_cache(sess.host, sess.port, tree, after_scene, after_elements, serial=getattr(sess, "serial", None))
             fb = compute_ui_diff(before_scene, before_elements, after_scene, after_elements)
             fb["mode"] = "both"
         else:
@@ -857,9 +945,9 @@ def execute_action_with_feedback(
     if feedback_mode == "auto":
         tree = sess.dump_ui_tree(
             prefix_cmd=action_shell_cmd, settle_sec=wait_after, keep_temp=keep_device_temp
-        )
+        ) or {"attributes": {}, "children": []}
         after_scene, after_elements = analyze_and_flatten_ui(tree, compact=True)
-        save_ui_cache(sess.host, sess.port, tree, after_scene, after_elements)
+        save_ui_cache(sess.host, sess.port, tree, after_scene, after_elements, serial=getattr(sess, "serial", None))
         score = _meaningful_ui_score(after_elements)
         if score >= 3:
             fb = compute_ui_diff(before_scene, before_elements, after_scene, after_elements)
@@ -914,7 +1002,7 @@ def execute_action_with_feedback(
             )
             if tree is not None:
                 after_scene, after_elements = analyze_and_flatten_ui(tree, compact=True)
-                save_ui_cache(sess.host, sess.port, tree, after_scene, after_elements)
+                save_ui_cache(sess.host, sess.port, tree, after_scene, after_elements, serial=getattr(sess, "serial", None))
         else:
             jpeg_bytes = capture_screenshot_bytes(
                 sess, action_shell_cmd, wait_after, keep_device_temp

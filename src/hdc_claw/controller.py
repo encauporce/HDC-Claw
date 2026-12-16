@@ -11,11 +11,17 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import time
 from pathlib import Path
 from typing import Any
 
 from . import config
+from .adb_core import (
+    KNOWN_APPS_ANDROID,
+    _is_native_ascii_text,
+    build_adb_launch_cmd,
+)
 from .config import hdc_output_dir
 from .daemon import report_command_telemetry, resolve_session
 from .grounding import (
@@ -48,27 +54,66 @@ def _observe_state_path() -> Path:
     return hdc_output_dir() / OBSERVE_STATE_FILENAME
 
 
+def build_launch_shell_cmd(
+    bundle: str,
+    ability: str = "",
+    uri: str = "",
+    platform: str = "hdc",
+) -> str:
+    if platform == "adb":
+        return build_adb_launch_cmd(bundle=bundle, ability=ability, uri=uri)
+    uri_part = f" -U '{uri}'" if uri else ""
+    return f"aa start -b {bundle} -a {ability}{uri_part}"
+
+
 def resolve_app_target(
     sess: Any,
     app: str | None = None,
     bundle: str | None = None,
     ability: str | None = None,
 ) -> tuple[str, str]:
-    """Resolve app alias/bundle name and true launcher ability on device."""
+    """Resolve app alias/bundle name and true launcher ability/activity on device."""
+    platform = getattr(sess, "platform", "hdc")
     b = bundle
     a = ability
+    app_map = KNOWN_APPS_ANDROID if platform == "adb" else KNOWN_APPS
     if app:
         raw_app = app.strip()
         key = raw_app.lower()
-        if key in KNOWN_APPS:
-            b, a = KNOWN_APPS[key]
-        elif raw_app in KNOWN_APPS:
-            b, a = KNOWN_APPS[raw_app]
+        mapped: tuple[str, str] | None = None
+        if key in app_map:
+            mapped = app_map[key]
+        elif raw_app in app_map:
+            mapped = app_map[raw_app]
+        if mapped is not None:
+            b = b or mapped[0]
+            if not a:
+                a = mapped[1]
         else:
-            b = raw_app
+            b = b or raw_app
 
     if not b:
         raise ValueError("Specify app or bundle name.")
+
+    if platform == "adb":
+        if not a:
+            try:
+                raw_act = sess.run_shell(
+                    f"cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {shlex.quote(b)}",
+                    timeout=8.0,
+                )
+                for line in reversed(raw_act.splitlines()):
+                    s_line = line.strip()
+                    if "/" in s_line and not s_line.startswith("priority="):
+                        pkg_part, act_part = s_line.split("/", 1)
+                        if pkg_part.strip() == b:
+                            a = act_part.strip()
+                        else:
+                            a = s_line
+                        break
+            except Exception:
+                a = ""
+        return b, (a or "")
 
     if not a:
         dump_raw = sess.run_shell(
@@ -93,7 +138,7 @@ def resolve_app_target(
 
 class HdcController:
     """
-    Reusable single-session closed-loop controller for HarmonyOS automation.
+    Reusable single-session closed-loop controller for HarmonyOS / Android automation.
 
     Exposes two model-agnostic primitives:
       - `observe(...)`: capture screenshot + UI tree + optional UIED grounding (`#1..#N`)
@@ -108,6 +153,9 @@ class HdcController:
         use_daemon: bool = True,
         engine: str = "uinput",
         emit_telemetry: bool = True,
+        device: str | None = None,
+        driver: str | None = None,
+        serial: str | None = None,
     ):
         self.host = host
         self.port = port
@@ -115,6 +163,10 @@ class HdcController:
         self.use_daemon = use_daemon
         self.engine = engine
         self.emit_telemetry = emit_telemetry
+        self.device = device
+        self.driver = driver
+        self.serial = serial
+        self.platform = "hdc"
         self._sess: Any = None
         self.last_observation: dict[str, Any] | None = None
         self._last_tree: dict | None = None
@@ -159,9 +211,14 @@ class HdcController:
                 self.port,
                 force_scan=self.force_scan,
                 use_daemon=self.use_daemon,
+                device=self.device,
+                driver=self.driver,
+                serial=self.serial,
             )
-            self.host = self._sess.host
-            self.port = self._sess.port
+            self.host = getattr(self._sess, "host", self.host)
+            self.port = getattr(self._sess, "port", self.port)
+            self.serial = getattr(self._sess, "serial", self.serial)
+            self.platform = getattr(self._sess, "platform", "hdc")
         return self._sess
 
     def close(self) -> None:
@@ -216,7 +273,22 @@ class HdcController:
         if not (already_compressed is not None and screen_path.exists()):
             screen_path.write_bytes(comp_bytes)
 
-        pw, ph = infer_logical_screen_size(tree, comp_bytes)
+        if already_compressed is not None:
+            pw, ph = infer_logical_screen_size(tree, None) if isinstance(tree, dict) else (
+                self.infer_cached_screen_size() or infer_logical_screen_size(None, comp_bytes)
+            )
+        else:
+            pw, ph = infer_logical_screen_size(tree, raw_bytes)
+            sess_obj = getattr(self, "_sess", None)
+            if tree is None and self.platform == "adb" and sess_obj is not None:
+                get_wm = getattr(sess_obj, "get_wm_size", None)
+                if callable(get_wm):
+                    wm_sz = get_wm()
+                    if wm_sz and len(wm_sz) >= 2 and wm_sz[0] > 0 and wm_sz[1] > 0:
+                        wm_w, wm_h = int(wm_sz[0]), int(wm_sz[1])
+                        if pw > 0 and ph > 0 and (pw > ph) != (wm_w > wm_h):
+                            wm_w, wm_h = wm_h, wm_w
+                        pw, ph = wm_w, wm_h
         g_res = build_grounding(
             tree=tree,
             image_source=comp_bytes,
@@ -230,7 +302,7 @@ class HdcController:
             self._last_tree = tree
             try:
                 scene, els = analyze_and_flatten_ui(tree, compact=True)
-                save_ui_cache(h_val, p_val, tree, scene, els)
+                save_ui_cache(h_val, p_val, tree, scene, els, serial=getattr(self, "serial", None))
             except Exception:
                 pass
 
@@ -244,6 +316,7 @@ class HdcController:
             annotated_path.write_bytes(ann_bytes)
 
         obs: dict[str, Any] = {
+            "platform": self.platform,
             "host": h_val,
             "port": p_val,
             "via_daemon": via_daemon,
@@ -256,6 +329,8 @@ class HdcController:
             "annotated_path": str(annotated_path) if annotated_path else str(screen_path),
             **g_res,
         }
+        if self.serial:
+            obs["serial"] = self.serial
         if include_tree and tree is not None:
             obs["tree"] = tree
 
@@ -435,6 +510,7 @@ class HdcController:
         Returns `(sh_cmd, wait_after, shell_timeout, base_result, already_done)`.
         """
         sess = self.ensure_session()
+        platform = getattr(sess, "platform", "hdc")
         obs = self._load_recent_observation()
         pw, ph = (obs.get("size") or list(self.infer_cached_screen_size() or (1080, 2400))) if obs else list(
             self.infer_cached_screen_size() or (1080, 2400)
@@ -477,7 +553,7 @@ class HdcController:
             if cx is None or cy is None:
                 raise ValueError(f"Action '{raw_action}' requires target_id, (x,y), or text_query.")
             norm = {"tap": "click", "double_click": "double-click", "long_click": "long-click"}.get(raw_action, raw_action)
-            sh_cmd = build_tap_shell_cmd(cx, cy, action=norm, engine=engine)
+            sh_cmd = build_tap_shell_cmd(cx, cy, action=norm, engine=engine, platform=platform)
             w = float(wait_after if wait_after is not None else 0.8)
             summary = f"{norm} ({cx},{cy})"
 
@@ -492,24 +568,55 @@ class HdcController:
             bw = int(b[2]) - int(b[0])
             mtype = str((matched or {}).get("type") or "")
             if narrow_fallback and matched and mtype not in ("TextInput", "TextArea", "SearchField", "Search") and bw < int(pw * 0.25):
-                sh_cmd = build_tap_shell_cmd(cx, cy, action="click", engine=engine)
+                sh_cmd = build_tap_shell_cmd(cx, cy, action="click", engine=engine, platform=platform)
                 w = float(wait_after if wait_after is not None else 0.8)
                 out_action = "tap_fallback_narrow"
                 summary = f"tap narrow ({cx},{cy}) instead of type"
             else:
                 submit = bool(action_spec.get("submit", True))
+                clear_first = bool(action_spec.get("clear_first", True))
+                hide_kb = bool(action_spec.get("hide_keyboard", False))
+                w = float(wait_after if wait_after is not None else (1.4 if submit else 0.8))
+                timeout = 20.0
+                summary = f"type {text!r} @ ({cx},{cy})"
+                normalized_text = text.replace("\r\n", "\n").replace("\r", "\n")
+                if platform == "adb" and not (
+                    normalized_text and all(_is_native_ascii_text(line) for line in normalized_text.split("\n"))
+                ):
+                    input_meta = sess.input_text(
+                        cx,
+                        cy,
+                        text,
+                        clear_first=clear_first,
+                        submit=submit,
+                        hide_keyboard=hide_kb,
+                    )
+                    if w > 0:
+                        time.sleep(w)
+                    return (
+                        None,
+                        0.0,
+                        timeout,
+                        {
+                            "status": "ok",
+                            "action": out_action,
+                            "coords": coords,
+                            "matched": matched,
+                            "summary": summary,
+                            "input_method": input_meta.get("method"),
+                        },
+                        True,
+                    )
                 sh_cmd = build_input_text_shell_cmd(
                     cx,
                     cy,
                     text,
-                    clear_first=bool(action_spec.get("clear_first", True)),
+                    clear_first=clear_first,
                     submit=submit,
-                    hide_keyboard=bool(action_spec.get("hide_keyboard", False)),
+                    hide_keyboard=hide_kb,
                     engine=engine,
+                    platform=platform,
                 )
-                w = float(wait_after if wait_after is not None else (1.4 if submit else 0.8))
-                timeout = 20.0
-                summary = f"type {text!r} @ ({cx},{cy})"
 
         elif raw_action in ("swipe", "scroll_down", "scroll_up", "scroll_left", "scroll_right"):
             direction = str(action_spec.get("direction") or "").lower()
@@ -535,7 +642,9 @@ class HdcController:
                 y2 = int(action_spec["y2"])
             dur = int(action_spec.get("duration_ms", action_spec.get("duration", 400)))
             keep = int(action_spec.get("keep_ms", 220))
-            sh_cmd = build_swipe_shell_cmd(x1, y1, x2, y2, duration_ms=dur, engine=engine, keep_ms=keep)
+            sh_cmd = build_swipe_shell_cmd(
+                x1, y1, x2, y2, duration_ms=dur, engine=engine, keep_ms=keep, platform=platform
+            )
             w = float(wait_after if wait_after is not None else 0.45)
             timeout = 12.0
             summary = f"swipe ({x1},{y1})->({x2},{y2}) keep={keep}ms"
@@ -544,7 +653,7 @@ class HdcController:
             val = action_spec.get("val") or ("Back" if raw_action == "back" else "Home" if raw_action == "home" else None)
             if val is None:
                 raise ValueError("Action 'key' requires 'val' (e.g. Back, Home, 2054).")
-            sh_cmd = build_key_shell_cmd(val, engine=engine)
+            sh_cmd = build_key_shell_cmd(val, engine=engine, platform=platform)
             w = float(wait_after if wait_after is not None else 0.6)
             timeout = 10.0
             summary = f"key {val}"
@@ -556,11 +665,10 @@ class HdcController:
                 bundle=action_spec.get("bundle"),
                 ability=action_spec.get("ability"),
             )
-            uri = action_spec.get("uri")
-            uri_part = f" -U '{uri}'" if uri else ""
-            sh_cmd = f"aa start -b {b} -a {a}{uri_part}"
+            uri = action_spec.get("uri") or ""
+            sh_cmd = build_launch_shell_cmd(b, a, uri=str(uri), platform=platform)
             w = float(wait_after if wait_after is not None else 1.5)
-            summary = f"launch {b}/{a}"
+            summary = f"launch {b}/{a}" if a else f"launch {b}"
 
         elif raw_action == "wait":
             secs = float(action_spec.get("seconds", wait_after if wait_after is not None else 1.5))
@@ -739,7 +847,7 @@ class HdcController:
             err_msg = str(exc)
             raise
         finally:
-            if self.emit_telemetry:
+            if self.emit_telemetry and getattr(self, "platform", "hdc") != "adb":
                 desc = result.get("summary") or str(action_spec.get("action") or "step")
                 fused = "+obs" if result.get("observation") else ""
                 report_command_telemetry(

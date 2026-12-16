@@ -1,9 +1,23 @@
 """
-HDC-Claw: Pure-Python HarmonyOS NEXT / 6.0 HDC Protocol Client & AI Agent UI Automation Toolkit.
+HDC-Claw: Pure-Python HarmonyOS NEXT / 6.0 HDC & Android ADB Protocol Client & AI Agent UI Automation Toolkit.
 """
 
+from .adb_core import (
+    ADB_KEYCODE_MAP,
+    KNOWN_APPS_ANDROID,
+    AdbError,
+    AdbSession,
+    adb_connect_wireless,
+    android_xml_to_ohos_tree,
+    list_adb_devices,
+)
+from .config import (
+    resolve_device_target,
+    save_hdc_config,
+)
 from .controller import (
     HdcController,
+    build_launch_shell_cmd,
     resolve_app_target,
 )
 from .daemon import (
@@ -53,6 +67,7 @@ from .uied_core import has_uied_deps
 from .vision import (
     VLM_PRESETS,
     compress_image_bytes,
+    extract_image_payload,
     resolve_vlm_preset,
     run_long_screen,
     stitch_and_slice_frames,
@@ -62,12 +77,22 @@ __version__ = "5.0.0"
 __all__ = [
     "HdcController",
     "resolve_app_target",
+    "build_launch_shell_cmd",
     "build_grounding",
     "extract_tree_grounding",
     "annotate_grounding_bytes",
     "infer_logical_screen_size",
     "has_uied_deps",
     "HdcSession",
+    "AdbSession",
+    "AdbError",
+    "android_xml_to_ohos_tree",
+    "list_adb_devices",
+    "adb_connect_wireless",
+    "KNOWN_APPS_ANDROID",
+    "ADB_KEYCODE_MAP",
+    "resolve_device_target",
+    "save_hdc_config",
     "DaemonClientSession",
     "LocalHdcDaemonServer",
     "resolve_session",
@@ -94,6 +119,7 @@ __all__ = [
     "VLM_PRESETS",
     "resolve_vlm_preset",
     "compress_image_bytes",
+    "extract_image_payload",
     "run_long_screen",
     "stitch_and_slice_frames",
     "get_local_lan_ip",

@@ -21,7 +21,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import CLIENT_META, DAEMON_LOG_PATH, fmt_ms as _fmt_ms
+from .config import CLIENT_META, DAEMON_LOG_PATH, fmt_ms as _fmt_ms, resolve_device_target
 from .protocol import (
     ANSI_ESCAPE_RE,
     HdcSession,
@@ -637,14 +637,35 @@ def resolve_session(
     auto_scan: bool = True,
     force_scan: bool = False,
     use_daemon: bool = True,
-) -> HdcSession | DaemonClientSession:
+    device: str | None = None,
+    driver: str | None = None,
+    serial: str | None = None,
+) -> Any:
     """
-    Resolve and return an active, connected session (either multiplexed via daemon or direct).
-    Automatically uses the local daemon for ultra-low latency (<15ms) when enabled.
+    Resolve and return an active, connected session (ADB, multiplexed daemon, or direct HDC).
     """
+    target = resolve_device_target(
+        device=device,
+        driver=driver,
+        serial=serial,
+        host=host,
+        port=port,
+    )
+    if target["driver"] == "adb":
+        from .adb_core import AdbSession
+
+        sess = AdbSession(
+            serial=target["serial"],
+            adb_host=target["host"] or "127.0.0.1",
+            adb_port=target["port"] or 5037,
+            adb_path=target.get("adb_path") or None,
+        )
+        sess.connect()
+        return sess
+
     saved = load_saved_target()
-    target_host = host or saved.get("host", "192.168.1.115")
-    target_port = port or saved.get("port", 35429)
+    target_host = target["host"] or saved.get("host", "192.168.1.115")
+    target_port = target["port"] or saved.get("port", 35429)
 
     if use_daemon and not force_scan:
         client = try_connect_daemon(target_host, target_port)

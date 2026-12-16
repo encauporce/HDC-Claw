@@ -1,37 +1,48 @@
 # HDC-Claw v5.0 Command & Driver Reference
 
-All subcommands accept global `--host <ip> --port <port> [--scan] [--no-daemon] [-q]` and optional `--output <path>` (defaults to `~/.gemini/hdc_last_output.json`).
+All subcommands accept global `[--device <profile>] [--driver auto|hdc|adb] [--serial <id>] [--host <ip>] [--port <port>] [--scan] [--no-daemon] [-q]` and optional `--output <path>` (defaults to `~/.gemini/hdc_last_output.json`).
+
+Named device profiles live in `~/.gemini/hdc_config.json` (`devices.<name>`, `default_device`, `driver`, `adb_path`). Resolution priority: `explicit CLI flags > env vars (HDC_DEVICE, HDC_DRIVER, ANDROID_SERIAL, HDC_HOST, HDC_PORT, ADB_PATH) > named/default profile > global config > default "hdc"`.
 
 ## 1. Everyday Cerebellum & Queue Reference (`decision_loop.py`)
 
-In normal workflows, the Brain specifies intent via `--goal` or `tasks.json` and lets `decision_loop.py` drive the phone. Supported backends (`--backend auto|systemone|lmstudio|gemini`):
-- `--backend systemone [--systemone-url http://127.0.0.1:8899/v1/systemone]` — native `/v1/systemone` protocol for local `vllm-d3-flash` (auto-launches LM Studio's downloaded `vllm-d3-flash-GGUF` via bundled `llama-server.exe` with `-b 6144 -ub 6144` when port `8899` isn't already running; `--no-auto-start` to disable).
+In normal workflows, the Brain specifies intent via `tasks.json` (parallel queue default for multi-app/exploratory tasks) or `--goal` (single-app short tasks) and lets `decision_loop.py` drive the phone. Supported backends (`--backend auto|systemone-kv|systemone|lmstudio|gemini`):
+- `--backend systemone-kv` (**preferred by `auto`**) — connects to or auto-launches the resident local stateful KV daemon (`d3_stateful_server.py` on `127.0.0.1:8898`, `--stateful-url`, `--d3-model flash|mini`, `--idle-timeout-sec 1800`). Options: `--action-mode auto|xy|som` (`auto` enables CUDA zero-box 26-bin `A..Z` XY + `swipe_at`/`drag` with 0ms grounding and falls back to SoM on Vulkan), `--history-mode compact|full|off`, `--history-max-frames 16`, `--current-orig-mode compact|full|off` (pass-1 dual `[compact orig, full ann]`), `--low-conf-threshold 0.30`, `--low-conf-streak 2` (fast `handoff` before blind clicks + 2-cycle UI oscillation guard).
+- `--backend systemone [--systemone-url http://127.0.0.1:8899/v1/systemone]` — stateless `/v1/systemone` endpoint for `vllm-d3-flash`.
 - `--backend lmstudio [--base-url http://127.0.0.1:1234/v1] [--model <id>]` — OpenAI-compatible `/v1/chat/completions` VLM endpoint.
 - `--backend gemini` — `gemini-decision-1` (`GEMINI_API_KEY` + `google-genai`, default `--timeout-ms 12000`).
 
 ### Single-Intent Mode
-`python scripts/decision_loop.py [--backend auto|systemone|lmstudio|gemini] --app <alias_or_bundle> --goal "<unconditional sequential stages>" [--input-text "..."] [--forbid 确认收货 立即付款] [--max-steps 8] [--preset fast|hd] [--timeout-ms 0] [--restore-normal]`
+`python scripts/decision_loop.py [--backend auto|systemone-kv|systemone|lmstudio|gemini] [--d3-model flash|mini] [--action-mode auto|xy|som] --app <alias_or_bundle> --goal "<unconditional sequential stages>" [--input-text "..."] [--forbid 确认收货 立即付款] [--max-steps 12] [--preset fast|hd] [--current-orig-mode compact|full|off] [--low-conf-threshold 0.30] [--low-conf-streak 2] [--restore-normal]`
 
-### Background Task Queue (`--queue tasks.json [--restore-normal] [--timeout-ms 12000]`)
-Run multiple stage intents in one Keep-Alive session; outcomes + monotonic `event_seq`/`events` are written atomically under a file lock after each task so an external Brain can concurrently call `append_queue_tasks(...)` or append pending cards while the queue runs:
+### Background Task Queue (`--queue tasks.json [--keep-alive-sec 20] [--restore-normal]`)
+Run multiple stage intents in one Keep-Alive session; outcomes + monotonic `event_seq`/`events` are written atomically under a file lock after each task so an external Brain can concurrently inspect finished cards and steer pending work:
 ```json
 {
   "auto_normal_screen": true,
   "tasks": [
-    {"id": "jd", "app": "com.jd.hm.mall", "input_text": "ns2pro手柄", "goal": "...", "on_fail": "continue"},
-    {"id": "tb", "app": "com.taobao.taobao4hmos", "ability": "Taobao_mainAbility", "input_text": "ns2pro手柄", "goal": "...", "on_fail": "continue"},
+    {"id": "jd", "app": "京东", "input_text": "ns2pro手柄", "goal": "...", "on_fail": "continue"},
+    {"id": "tb", "app": "淘宝", "input_text": "ns2pro手柄", "goal": "...", "on_fail": "continue"},
     {"id": "sku_check", "kind": "step", "step": {"action": "swipe", "direction": "down"}, "observe_after": true}
   ]
 }
 ```
-Each task gets updated with `"status"` (`goal_reached` | `handoff` | `stopped` | `max_steps` | `error`), `"reason"`, `"final_screen"`, `"annotated_path"`, `"readable_texts"`, and `"trace_path"`. On failure/handoff, inspect `final_screen` / `annotated_path` first rather than loading full `trace.json` into context.
+Pass `--keep-alive-sec 20` so the queue worker stays warm after draining initial cards instead of exiting before the Brain finishes inspecting the last screenshot and hot-inserting a follow-up card.
+
+### Lock-Safe Live Queue Control (Zero-LLM / Zero-HDC CLI)
+**Never hand-edit `tasks.json` while `--queue` is running.** Use these atomic CLI flags against `--queue <tasks.json>`:
+- `--insert-next '<json|@file.json>'` — atomically insert urgent follow-up card(s) immediately ahead of remaining pending tasks.
+- `--append-task '<json|@file.json>'` — atomically append card(s) to the tail of `tasks.json`.
+- `--cancel-task <id...> | all | *` — cancel one or more pending tasks cleanly.
+- `--stop-queue` — set `stop_requested=true`, cancel remaining pending tasks, restore screen mode (if configured), and emit `queue_finished`.
+- `--queue-status` — print compact JSON `{queue_status, event_seq, stop_requested, tasks}` without dumping large fields.
 
 ### Parallel Brain ∥ Cerebellum Watcher (`--wait-event tasks.json`)
-Zero-LLM watcher (no `google-genai` / `GEMINI_API_KEY` needed) that exits immediately to wake the Brain on matching queue events while `--queue` continues running subsequent tasks on the phone:
-- `python decision_loop.py --wait-event tasks.json --on fail --after-seq 0 [--poll-ms 250] [--wait-timeout-sec 0]`
-- `--on fail`: wakes on any non-`goal_reached` `task_done` or `queue_finished`.
-- `--on any`: wakes on every `task_done` or `queue_finished`.
-- Returns `{"event": {...}, "next_seq": N, "queue_status": "running|paused|idle", "tasks": [...]}` cleanly so the Brain can inspect failures, append retries via `append_queue_tasks` (or edit `tasks.json`), and re-arm `--wait-event --after-seq N`.
+Zero-LLM watcher (no API keys needed) that exits immediately to wake the Brain on matching queue events while `--queue` continues running subsequent tasks on the phone:
+- `python decision_loop.py --wait-event tasks.json --on any --after-seq 0 [--poll-ms 250] [--wait-timeout-sec 0]`
+- `--on any`: wakes on every `task_done` or `queue_finished` (**default for multi-app search / comparison pipelines**).
+- `--on fail`: wakes only on non-`goal_reached` `task_done` or `queue_finished`.
+- Returns `{"event": {...}, "next_seq": N, "queue_status": "running|paused|idle", "tasks": [...]}` so the Brain inspects `event.final_screen` and steers the live queue via `--insert-next` / `--append-task` / `--cancel-task` / `--stop-queue` before re-arming `--after-seq N`.
 
 ### `--extra-actions` Format
 Pass inline JSON or a `.json` file path:
@@ -67,7 +78,7 @@ Executes one canonical action against the latest `observe` snapshot (in-memory i
 ```python
 from hdc_claw import HdcController
 
-with HdcController(host="192.168.1.243", port=33743) as ctrl:
+with HdcController(host="192.168.1.100", port=35429) as ctrl:
     obs = ctrl.observe(preset="fast", ground="auto")
     # Single-shot fused (action + wait + snapshot_display + dumpLayout in 1 shell pipeline):
     res = ctrl.step({"action": "tap", "target_id": 17}, observe_after=True)
@@ -90,14 +101,19 @@ with HdcController(host="192.168.1.243", port=33743) as ctrl:
 - **`batch`**: `--steps '["tap-text 搜索", "wait-text 历史 4.0", "dump-diff"]' [-F auto]`
 - **`deliver-file`**: `--file <path> [--open-with <app>]`
 
-## 4. Admin & Skill Sync (`connect`, `shell`, `push`, `pull`, `install`, `clean-temp`, `daemon`, `config`, `skill`)
+## 4. Admin, Multi-Device Profiles & Skill Sync (`connect`, `shell`, `push`, `pull`, `install`, `clean-temp`, `daemon`, `config`, `skill`)
 
-- `hdc-claw connect --host <ip> --port <port> [--scan]` (daemon runs on `127.0.0.1:18710`, log at `~/.gemini/hdc_daemon.log`)
-- `hdc-claw config --output-dir <path>`
+- `hdc-claw connect --host <ip> --port <port> [--scan]` (HDC daemon runs on `127.0.0.1:18710`, log at `~/.gemini/hdc_daemon.log`)
+- `hdc-claw --driver adb [--serial <serial>] connect` (connects via local ADB server `127.0.0.1:5037`, auto-starting `adb start-server` if needed)
+- `hdc-claw config --add-device phone --device-driver adb --device-serial 192.168.1.50:5555`
+- `hdc-claw config --add-device matepad --device-driver hdc --device-host 192.168.1.100 --device-port 35429`
+- `hdc-claw config --default-device matepad | --list-devices | --remove-device phone | --adb-path <path> | --output-dir <path>`
+- `hdc-claw install --hap <file.hap>` (HarmonyOS) or `hdc-claw --driver adb install --apk <file.apk>` (Android)
 - `hdc-claw clean-temp [--keep-b64]`
 - `hdc-claw skill install [--target <dir>]` — syncs canonical `skills/harmonyos-hdc/` (default `~/.gemini/config/skills/harmonyos-hdc/`).
 
 ## 5. Device Safety & Environment Notes
 
-- **Lockscreen**: `uitest snapshot_display` captures blank/black on secure PIN screens; `power-shell wakeup` cannot unlock. Stop and request physical unlock.
+- **Lockscreen**: `uitest snapshot_display` / `adb screencap` capture blank/locked screens on secure PIN locks; wakeup cannot unlock. Stop and request physical unlock.
+- **Android Zero-APK Unicode Input**: Android's `input text` only accepts ASCII (`%s` spaces). When non-ASCII text is passed on ADB, `hdc-claw` probes zero-APK clipboard/IME helpers already present on the device and raises a clear error if stock non-root Android blocks shell clipboard writes.
 - **Git Bash on Windows**: Prefix `MSYS_NO_PATHCONV=1` when passing remote paths like `/data/local/tmp/...`, or run from PowerShell.

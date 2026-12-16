@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import threading
@@ -17,6 +18,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import config
+from .adb_core import _is_native_ascii_text, list_adb_devices
 from .config import (
     CONFIG_PATH,
     DEVICE_TMP_FILES,
@@ -25,10 +27,12 @@ from .config import (
     cleanup_device_temp_shell,
     hdc_output_dir,
     load_hdc_config,
+    resolve_device_target,
     resolve_output_path,
+    save_hdc_config,
     write_json_output,
 )
-from .controller import HdcController, resolve_app_target
+from .controller import HdcController, build_launch_shell_cmd, resolve_app_target
 from .daemon import (
     DAEMON_HOST,
     DAEMON_PORT,
@@ -146,31 +150,124 @@ def cmd_daemon(args):
             print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
+def _cli_session(args, auto_scan: bool = True):
+    return resolve_session(
+        getattr(args, "host", None),
+        getattr(args, "port", None),
+        auto_scan=auto_scan,
+        force_scan=getattr(args, "scan", False),
+        use_daemon=not getattr(args, "no_daemon", False),
+        device=getattr(args, "device", None),
+        driver=getattr(args, "driver", None),
+        serial=getattr(args, "serial", None),
+    )
+
+
+def _cli_controller(args, engine: str = "uinput", emit_telemetry: bool = False) -> HdcController:
+    return HdcController(
+        host=getattr(args, "host", None),
+        port=getattr(args, "port", None),
+        force_scan=getattr(args, "scan", False),
+        use_daemon=not getattr(args, "no_daemon", False),
+        engine=engine,
+        emit_telemetry=emit_telemetry,
+        device=getattr(args, "device", None),
+        driver=getattr(args, "driver", None),
+        serial=getattr(args, "serial", None),
+    )
+
+
 def cmd_config(args):
     cfg = load_hdc_config()
+    devices = cfg.get("devices") if isinstance(cfg.get("devices"), dict) else {}
+    cfg["devices"] = devices
     changed = False
-    if args.output_dir:
+
+    if getattr(args, "output_dir", None):
         path = Path(args.output_dir).expanduser().resolve()
         path.mkdir(parents=True, exist_ok=True)
         cfg["output_dir"] = str(path)
-        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
         changed = True
-    write_json_output(
-        getattr(args, "output", None),
-        {
-            "changed": changed,
-            "config_path": str(CONFIG_PATH),
-            "output_dir": str(hdc_output_dir()),
-            "config": cfg,
-        },
-    )
+
+    if getattr(args, "adb_path", None) is not None:
+        cfg["adb_path"] = str(args.adb_path).strip()
+        changed = True
+
+    if getattr(args, "default_driver", None):
+        cfg["driver"] = str(args.default_driver).strip().lower()
+        changed = True
+
+    add_name = getattr(args, "add_device", None)
+    if add_name:
+        prof = dict(devices.get(add_name) or {})
+        raw_drv = getattr(args, "device_driver", None)
+        if not raw_drv:
+            top_drv = getattr(args, "driver", None)
+            if top_drv in ("hdc", "adb"):
+                raw_drv = top_drv
+        if not raw_drv:
+            raw_drv = "adb" if (getattr(args, "device_serial", None) or getattr(args, "serial", None)) else prof.get("driver", "hdc")
+        prof["driver"] = str(raw_drv).strip().lower()
+
+        d_host = getattr(args, "device_host", None) or getattr(args, "host", None)
+        d_port = getattr(args, "device_port", None) or getattr(args, "port", None)
+        d_serial = getattr(args, "device_serial", None) or getattr(args, "serial", None)
+        d_adb = getattr(args, "device_adb_path", None)
+        if d_host:
+            prof["host"] = str(d_host).strip()
+        if d_port:
+            prof["port"] = int(d_port)
+        if d_serial:
+            prof["serial"] = str(d_serial).strip()
+        if d_adb:
+            prof["adb_path"] = str(d_adb).strip()
+        devices[add_name] = prof
+        changed = True
+
+    rem_name = getattr(args, "remove_device", None)
+    if rem_name and rem_name in devices:
+        del devices[rem_name]
+        if cfg.get("default_device") == rem_name:
+            cfg["default_device"] = ""
+        changed = True
+
+    def_dev = getattr(args, "default_device", None)
+    if def_dev is not None:
+        if def_dev and def_dev not in devices:
+            raise ValueError(
+                f"Cannot set --default-device to unknown profile {def_dev!r}. Configured: {', '.join(sorted(devices)) or '(none)'}"
+            )
+        cfg["default_device"] = def_dev
+        changed = True
+
+    if changed:
+        save_hdc_config(cfg)
+
+    payload = {
+        "changed": changed,
+        "config_path": str(CONFIG_PATH),
+        "output_dir": str(hdc_output_dir()),
+        "default_driver": cfg.get("driver", "hdc"),
+        "default_device": cfg.get("default_device", ""),
+        "devices": devices,
+        "config": cfg,
+    }
+    if getattr(args, "list_devices", False):
+        try:
+            payload["adb_devices"] = list_adb_devices(
+                adb_host=getattr(args, "host", None) or "127.0.0.1",
+                adb_port=getattr(args, "port", None) or 5037,
+                adb_path=cfg.get("adb_path") or None,
+            )
+        except Exception as exc:
+            payload["adb_devices"] = []
+            payload["adb_error"] = str(exc)
+
+    write_json_output(getattr(args, "output", None), payload)
 
 
 def cmd_clean_temp(args):
-    sess = resolve_session(
-        args.host, args.port, force_scan=args.scan, use_daemon=not args.no_daemon
-    )
+    sess = _cli_session(args)
     include_b64 = not args.keep_b64
     try:
         raw = sess.run_shell(cleanup_device_temp_shell(include_b64=include_b64), timeout=8.0)
@@ -180,6 +277,7 @@ def cmd_clean_temp(args):
         args.output,
         {
             "status": "cleaned",
+            "platform": getattr(sess, "platform", "hdc"),
             "paths": DEVICE_TMP_FILES,
             "included_b64": include_b64,
             "output": ANSI_ESCAPE_RE.sub("", raw).strip(),
@@ -189,35 +287,39 @@ def cmd_clean_temp(args):
 
 def cmd_connect(args):
     t0 = time.perf_counter()
-    sess = resolve_session(
-        args.host, args.port, auto_scan=True, force_scan=args.scan, use_daemon=not args.no_daemon
-    )
+    sess = _cli_session(args, auto_scan=True)
+    platform = getattr(sess, "platform", "hdc")
     try:
-        raw = sess.run_shell(
-            "param get const.product.name; param get const.ohos.fullname; aa dump -l | head -n 20",
-            timeout=6.0,
-        )
+        if platform == "adb":
+            raw = sess.run_shell(
+                "getprop ro.product.model; getprop ro.build.version.release; wm size",
+                timeout=6.0,
+            )
+        else:
+            raw = sess.run_shell(
+                "param get const.product.name; param get const.ohos.fullname; aa dump -l | head -n 20",
+                timeout=6.0,
+            )
     finally:
         sess.close()
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
-    write_json_output(
-        args.output,
-        {
-            "status": "connected",
-            "host": sess.host,
-            "port": sess.port,
-            "via_daemon": getattr(sess, "is_daemon_client", False),
-            "elapsed_ms": elapsed_ms,
-            "device_info": ANSI_ESCAPE_RE.sub("", raw).strip(),
-        },
-    )
+    payload = {
+        "status": "connected",
+        "platform": platform,
+        "host": sess.host,
+        "port": sess.port,
+        "via_daemon": getattr(sess, "is_daemon_client", False),
+        "elapsed_ms": elapsed_ms,
+        "device_info": ANSI_ESCAPE_RE.sub("", raw).strip(),
+    }
+    if getattr(sess, "serial", None):
+        payload["serial"] = sess.serial
+    write_json_output(args.output, payload)
 
 
 def cmd_shell(args):
     t0 = time.perf_counter()
-    sess = resolve_session(
-        args.host, args.port, force_scan=args.scan, use_daemon=not args.no_daemon
-    )
+    sess = _cli_session(args)
     try:
         raw = sess.run_shell(args.cmd, timeout=args.timeout, use_pty=args.pty)
     finally:
@@ -239,9 +341,7 @@ def cmd_shell(args):
 
 def cmd_dump_ui(args):
     t0 = time.perf_counter()
-    sess = resolve_session(
-        args.host, args.port, force_scan=args.scan, use_daemon=not args.no_daemon
-    )
+    sess = _cli_session(args)
     used_cache = False
     try:
         if args.use_cache:
@@ -250,14 +350,16 @@ def cmd_dump_ui(args):
                 cache
                 and cache.get("valid")
                 and cache.get("tree")
+                and cache.get("host") == sess.host
+                and cache.get("serial") == getattr(sess, "serial", None)
                 and (time.time() - cache.get("timestamp", 0)) <= args.cache_ttl
             ):
                 tree = cache["tree"]
                 used_cache = True
             else:
-                tree = sess.dump_ui_tree(keep_temp=args.keep_device_temp)
+                tree = sess.dump_ui_tree(keep_temp=args.keep_device_temp) or {"attributes": {}, "children": []}
         else:
-            tree = sess.dump_ui_tree(keep_temp=args.keep_device_temp)
+            tree = sess.dump_ui_tree(keep_temp=args.keep_device_temp) or {"attributes": {}, "children": []}
     finally:
         sess.close()
 
@@ -267,12 +369,14 @@ def cmd_dump_ui(args):
         tree, filter_re=filter_re, compact=compact, include_statusbar=args.include_statusbar
     )
     if not used_cache and filter_re is None and compact:
-        save_ui_cache(sess.host, sess.port, tree, scene, elements)
+        save_ui_cache(sess.host, sess.port, tree, scene, elements, serial=getattr(sess, "serial", None))
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     write_json_output(
         args.output,
         {
+            "platform": getattr(sess, "platform", "hdc"),
+            "serial": getattr(sess, "serial", None),
             "host": sess.host,
             "port": sess.port,
             "via_daemon": getattr(sess, "is_daemon_client", False),
@@ -289,9 +393,8 @@ def cmd_dump_ui(args):
 
 def cmd_tap(args):
     t0 = time.perf_counter()
-    sess = resolve_session(
-        args.host, args.port, force_scan=args.scan, use_daemon=not args.no_daemon
-    )
+    sess = _cli_session(args)
+    platform = getattr(sess, "platform", "hdc")
     try:
         target_el = None
         before_scene = None
@@ -314,7 +417,7 @@ def cmd_tap(args):
             )
             cx, cy = target_el["center"]
 
-        sh_cmd = build_tap_shell_cmd(cx, cy, action=args.action, engine=args.engine)
+        sh_cmd = build_tap_shell_cmd(cx, cy, action=args.action, engine=args.engine, platform=platform)
         fb_mode = args.feedback
         if fb_mode == "none" and args.dump_after:
             fb_mode = "summary"
@@ -337,6 +440,7 @@ def cmd_tap(args):
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     res = {
+        "platform": platform,
         "action": args.action,
         "engine": args.engine,
         "via_daemon": getattr(sess, "is_daemon_client", False),
@@ -358,9 +462,8 @@ def cmd_tap(args):
 
 def cmd_input_text(args):
     t0 = time.perf_counter()
-    sess = resolve_session(
-        args.host, args.port, force_scan=args.scan, use_daemon=not args.no_daemon
-    )
+    sess = _cli_session(args)
+    platform = getattr(sess, "platform", "hdc")
     try:
         target_el = None
         before_scene = None
@@ -383,33 +486,65 @@ def cmd_input_text(args):
             )
             cx, cy = target_el["center"]
 
-        full_cmd = build_input_text_shell_cmd(
-            cx,
-            cy,
-            args.text,
-            clear_first=args.clear_first,
-            submit=bool(args.press_enter or args.submit),
-            hide_keyboard=args.hide_keyboard,
-            engine=args.engine,
-        )
-        out_str, fb_data = execute_action_with_feedback(
-            sess,
-            full_cmd,
-            feedback_mode=args.feedback,
-            wait_after=args.wait_after,
-            before_scene=before_scene,
-            before_elements=before_elements,
-            wait_change=args.wait_change,
-            annotate=getattr(args, "annotate", False),
-            crop_target=target_el,
-            keep_device_temp=getattr(args, "keep_device_temp", False),
-            preset=getattr(args, "preset", "fast"),
-        )
+        submit = bool(args.press_enter or args.submit)
+        norm_text = args.text.replace("\r\n", "\n").replace("\r", "\n")
+        if platform == "adb" and not (
+            norm_text and all(_is_native_ascii_text(line) for line in norm_text.split("\n"))
+        ):
+            meta = sess.input_text(
+                cx,
+                cy,
+                args.text,
+                clear_first=args.clear_first,
+                submit=submit,
+                hide_keyboard=args.hide_keyboard,
+            )
+            out_str = json.dumps(meta, ensure_ascii=False)
+            fb_data = None
+            if args.feedback and args.feedback != "none":
+                _, fb_data = execute_action_with_feedback(
+                    sess,
+                    "true",
+                    feedback_mode=args.feedback,
+                    wait_after=args.wait_after,
+                    before_scene=before_scene,
+                    before_elements=before_elements,
+                    wait_change=args.wait_change,
+                    annotate=getattr(args, "annotate", False),
+                    crop_target=target_el,
+                    keep_device_temp=getattr(args, "keep_device_temp", False),
+                    preset=getattr(args, "preset", "fast"),
+                )
+        else:
+            full_cmd = build_input_text_shell_cmd(
+                cx,
+                cy,
+                args.text,
+                clear_first=args.clear_first,
+                submit=submit,
+                hide_keyboard=args.hide_keyboard,
+                engine=args.engine,
+                platform=platform,
+            )
+            out_str, fb_data = execute_action_with_feedback(
+                sess,
+                full_cmd,
+                feedback_mode=args.feedback,
+                wait_after=args.wait_after,
+                before_scene=before_scene,
+                before_elements=before_elements,
+                wait_change=args.wait_change,
+                annotate=getattr(args, "annotate", False),
+                crop_target=target_el,
+                keep_device_temp=getattr(args, "keep_device_temp", False),
+                preset=getattr(args, "preset", "fast"),
+            )
     finally:
         sess.close()
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     res = {
+        "platform": platform,
         "status": "input_sent",
         "via_daemon": getattr(sess, "is_daemon_client", False),
         "locator_used_cache": used_cache,
@@ -417,7 +552,7 @@ def cmd_input_text(args):
         "coords": [cx, cy],
         "matched_element": target_el,
         "text": args.text,
-        "submitted": bool(args.press_enter or args.submit),
+        "submitted": submit,
         "output": out_str,
     }
     if fb_data:
@@ -435,7 +570,9 @@ def execute_batch_steps(
     keep_device_temp: bool = False,
     preset: str = "fast",
 ) -> tuple[list[dict], dict | None]:
-    """Execute batch step directives within one open HDC session."""
+    """Execute batch step directives within one open HDC / ADB session."""
+    platform = getattr(sess, "platform", "hdc")
+    serial = getattr(sess, "serial", None)
     results = []
     last_scene = None
     last_elements = None
@@ -452,7 +589,9 @@ def execute_batch_steps(
             results.append({"step": step_str, "status": f"slept {dur}s"})
         elif verb in ("click", "double-click", "long-click"):
             x_s, y_s = rest.split()
-            sh_cmd = build_tap_shell_cmd(int(x_s), int(y_s), action=verb, engine=engine)
+            sh_cmd = build_tap_shell_cmd(
+                int(x_s), int(y_s), action=verb, engine=engine, platform=platform
+            )
             invalidate_ui_cache()
             out = sess.run_shell(sh_cmd, timeout=8.0)
             results.append({"step": step_str, "command": sh_cmd, "output": out.strip()})
@@ -461,13 +600,15 @@ def execute_batch_steps(
             x1, y1, x2, y2 = map(int, coords[:4])
             dur = int(coords[4]) if len(coords) > 4 else 400
             keep_ms = int(coords[5]) if len(coords) > 5 else 220
-            sh_cmd = build_swipe_shell_cmd(x1, y1, x2, y2, duration_ms=dur, engine=engine, keep_ms=keep_ms)
+            sh_cmd = build_swipe_shell_cmd(
+                x1, y1, x2, y2, duration_ms=dur, engine=engine, keep_ms=keep_ms, platform=platform
+            )
             invalidate_ui_cache()
             out = sess.run_shell(sh_cmd, timeout=8.0)
             results.append({"step": step_str, "command": sh_cmd, "output": out.strip()})
         elif verb in ("key", "back", "home", "submit"):
-            k_val = {"back": "Back", "home": "Home", "submit": "2054"}.get(verb, rest)
-            sh_cmd = build_key_shell_cmd(k_val, engine=engine)
+            k_val = {"back": "Back", "home": "Home", "submit": "Enter"}.get(verb, rest)
+            sh_cmd = build_key_shell_cmd(k_val, engine=engine, platform=platform)
             invalidate_ui_cache()
             out = sess.run_shell(sh_cmd, timeout=6.0)
             results.append({"step": step_str, "command": sh_cmd, "output": out.strip()})
@@ -475,8 +616,12 @@ def execute_batch_steps(
             t_parts = rest.split(maxsplit=2)
             x, y, txt = int(t_parts[0]), int(t_parts[1]), t_parts[2]
             invalidate_ui_cache()
-            out = sess.run_shell(build_base64_input_cmd(x, y, txt), timeout=8.0)
-            results.append({"step": step_str, "output": out.strip()})
+            if platform == "adb":
+                meta = sess.input_text(x, y, txt)
+                results.append({"step": step_str, "output": f"ok ({meta.get('method', 'adb')})"})
+            else:
+                out = sess.run_shell(build_base64_input_cmd(x, y, txt), timeout=8.0)
+                results.append({"step": step_str, "output": out.strip()})
         elif verb in ("tap-text", "tap-key"):
             el, last_elements, last_scene, used_cache = resolve_element_from_cache_or_dump(
                 sess,
@@ -485,7 +630,9 @@ def execute_batch_steps(
                 allow_cache=True,
             )
             cx, cy = el["center"]
-            sh_cmd = build_tap_shell_cmd(cx, cy, action="click", engine=engine)
+            sh_cmd = build_tap_shell_cmd(
+                cx, cy, action="click", engine=engine, platform=platform
+            )
             invalidate_ui_cache()
             out = sess.run_shell(sh_cmd, timeout=8.0)
             results.append(
@@ -506,9 +653,9 @@ def execute_batch_steps(
             deadline = time.time() + timeout_s
             found_el = None
             while time.time() < deadline:
-                tree = sess.dump_ui_tree()
+                tree = sess.dump_ui_tree() or {"attributes": {}, "children": []}
                 last_scene, last_elements = analyze_and_flatten_ui(tree, compact=True)
-                save_ui_cache(sess.host, sess.port, tree, last_scene, last_elements)
+                save_ui_cache(sess.host, sess.port, tree, last_scene, last_elements, serial=serial)
                 _, all_els = analyze_and_flatten_ui(tree, compact=False, include_statusbar=True)
                 matches = find_matching_elements(all_els, text_query=query)
                 if matches:
@@ -523,11 +670,11 @@ def execute_batch_steps(
             results.append({"step": step_str, "output": ANSI_ESCAPE_RE.sub("", out).strip()})
         elif verb in ("dump-ui", "dump-summary", "dump-diff"):
             prev_sc, prev_els = last_scene, last_elements
-            tree = sess.dump_ui_tree()
+            tree = sess.dump_ui_tree() or {"attributes": {}, "children": []}
             f_re = re.compile(rest, re.I) if (verb == "dump-ui" and rest) else None
             sc, els = analyze_and_flatten_ui(tree, filter_re=f_re, compact=True)
             if f_re is None:
-                save_ui_cache(sess.host, sess.port, tree, sc, els)
+                save_ui_cache(sess.host, sess.port, tree, sc, els, serial=serial)
             last_scene, last_elements = sc, els
             if verb == "dump-diff":
                 results.append(
@@ -562,9 +709,7 @@ def cmd_batch(args):
     if not isinstance(steps, list):
         raise ValueError("--steps must be a JSON array of step strings")
 
-    sess = resolve_session(
-        args.host, args.port, force_scan=args.scan, use_daemon=not args.no_daemon
-    )
+    sess = _cli_session(args)
     try:
         results, fb_data = execute_batch_steps(
             sess,
@@ -593,18 +738,28 @@ def cmd_batch(args):
 
 def cmd_launch(args):
     t0 = time.perf_counter()
-    sess = resolve_session(
-        args.host, args.port, force_scan=args.scan, use_daemon=not args.no_daemon
-    )
+    sess = _cli_session(args)
+    platform = getattr(sess, "platform", "hdc")
     try:
         if args.list_apps:
-            raw = sess.run_shell("bm dump -a", timeout=10.0)
-            bundles = [
-                line.strip()
-                for line in ANSI_ESCAPE_RE.sub("", raw).splitlines()
-                if line.strip().startswith(("com.", "ohos.", "cn.", "org."))
-            ]
-            write_json_output(args.output, {"bundle_count": len(bundles), "bundles": bundles})
+            if platform == "adb":
+                raw = sess.run_shell("pm list packages", timeout=10.0)
+                bundles = [
+                    line.strip()[len("package:") :].strip()
+                    for line in ANSI_ESCAPE_RE.sub("", raw).splitlines()
+                    if line.strip().startswith("package:")
+                ]
+            else:
+                raw = sess.run_shell("bm dump -a", timeout=10.0)
+                bundles = [
+                    line.strip()
+                    for line in ANSI_ESCAPE_RE.sub("", raw).splitlines()
+                    if line.strip().startswith(("com.", "ohos.", "cn.", "org."))
+                ]
+            write_json_output(
+                args.output,
+                {"platform": platform, "bundle_count": len(bundles), "bundles": bundles},
+            )
             return
 
         bundle, ability = resolve_app_target(
@@ -614,8 +769,9 @@ def cmd_launch(args):
             ability=args.ability,
         )
 
-        uri_part = f" -U '{args.uri}'" if args.uri else ""
-        sh_cmd = f"aa start -b {bundle} -a {ability}{uri_part}"
+        sh_cmd = build_launch_shell_cmd(
+            bundle, ability, uri=args.uri or "", platform=platform
+        )
         out_str, fb_data = execute_action_with_feedback(
             sess,
             sh_cmd,
@@ -630,6 +786,7 @@ def cmd_launch(args):
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
     res = {
+        "platform": platform,
         "via_daemon": getattr(sess, "is_daemon_client", False),
         "elapsed_ms": elapsed_ms,
         "bundle": bundle,
@@ -646,64 +803,89 @@ def cmd_push(args):
     local_path = Path(args.local).resolve()
     if not local_path.exists():
         raise FileNotFoundError(f"Local file not found: {local_path}")
-    sess = resolve_session(
-        args.host, args.port, force_scan=args.scan, use_daemon=not args.no_daemon
-    )
+    sess = _cli_session(args)
+    platform = getattr(sess, "platform", "hdc")
     try:
-        info = push_file_over_shell(sess, local_path, args.remote)
+        if platform == "adb":
+            out = sess.push_file(str(local_path), args.remote)
+            info = {
+                "platform": "adb",
+                "local": str(local_path),
+                "remote": args.remote,
+                "output": out,
+            }
+        else:
+            info = push_file_over_shell(sess, local_path, args.remote)
     finally:
         sess.close()
     write_json_output(args.output, {"status": "pushed", **info})
 
 
 def cmd_pull(args):
-    sess = resolve_session(
-        args.host, args.port, force_scan=args.scan, use_daemon=not args.no_daemon
-    )
+    sess = _cli_session(args)
+    platform = getattr(sess, "platform", "hdc")
+    local_dest = Path(args.local).resolve()
     try:
-        bytes_len = pull_file_over_shell(sess, args.remote, Path(args.local).resolve())
+        if platform == "adb":
+            sess.pull_file(args.remote, str(local_dest))
+            bytes_len = local_dest.stat().st_size if local_dest.exists() else 0
+        else:
+            bytes_len = pull_file_over_shell(sess, args.remote, local_dest)
     finally:
         sess.close()
     print(f"Success! Pulled {bytes_len} bytes to: {args.local}")
 
 
 def cmd_install(args):
-    hap_path = Path(args.hap).resolve()
-    if not hap_path.exists():
-        raise FileNotFoundError(f"HAP file not found: {hap_path}")
-    remote_tmp = f"/data/local/tmp/{hap_path.name}"
-    sess = resolve_session(
-        args.host, args.port, force_scan=args.scan, use_daemon=not args.no_daemon
-    )
+    raw_pkg = getattr(args, "apk", None) or getattr(args, "hap", None) or getattr(args, "pkg", None)
+    if not raw_pkg:
+        raise ValueError("Specify --hap <.hap> (HarmonyOS) or --apk <.apk> / --pkg <path> (Android).")
+    pkg_path = Path(raw_pkg).resolve()
+    if not pkg_path.exists():
+        raise FileNotFoundError(f"Package file not found: {pkg_path}")
+    sess = _cli_session(args)
+    platform = getattr(sess, "platform", "hdc")
     try:
-        push_info = push_file_over_shell(sess, hap_path, remote_tmp)
-        raw = sess.run_shell(f"bm install -p '{remote_tmp}'; rm -f '{remote_tmp}'", timeout=30.0)
+        if platform == "adb":
+            raw = sess.install_pkg(str(pkg_path))
+            push_info = None
+        else:
+            remote_tmp = f"/data/local/tmp/{pkg_path.name}"
+            push_info = push_file_over_shell(sess, pkg_path, remote_tmp)
+            raw = sess.run_shell(f"bm install -p '{remote_tmp}'; rm -f '{remote_tmp}'", timeout=30.0)
     finally:
         sess.close()
-    write_json_output(
-        args.output,
-        {
-            "status": "install_executed",
-            "push_info": push_info,
-            "install_output": ANSI_ESCAPE_RE.sub("", raw).strip(),
-        },
-    )
+    payload = {
+        "status": "install_executed",
+        "platform": platform,
+        "package": str(pkg_path),
+        "install_output": ANSI_ESCAPE_RE.sub("", raw).strip(),
+    }
+    if push_info is not None:
+        payload["push_info"] = push_info
+    write_json_output(args.output, payload)
 
 
 def cmd_screen(args):
     t0 = time.perf_counter()
-    sess = resolve_session(
-        args.host, args.port, force_scan=args.scan, use_daemon=not args.no_daemon
-    )
+    sess = _cli_session(args)
+    platform = getattr(sess, "platform", "hdc")
     try:
         if args.mode == "keep-awake":
             timeout_ms = getattr(args, "timeout_ms", 1800000)
-            raw = sess.run_shell(
-                f"power-shell wakeup; power-shell timeout -o {timeout_ms}", timeout=5.0
-            )
+            if platform == "adb":
+                raw = sess.run_shell(
+                    f"input keyevent 224; svc power stayon usb; settings put system screen_off_timeout {int(timeout_ms)}",
+                    timeout=8.0,
+                )
+            else:
+                raw = sess.run_shell(
+                    f"power-shell wakeup; power-shell timeout -o {timeout_ms}", timeout=5.0
+                )
             write_json_output(
                 args.output,
                 {
+                    "platform": platform,
                     "mode": "keep-awake",
                     "timeout_ms": timeout_ms,
                     "note": "screen timeout extended; performance mode is NOT enabled",
@@ -711,27 +893,56 @@ def cmd_screen(args):
                 },
             )
         elif args.mode == "performance":
-            raw = sess.run_shell("power-shell setmode 602", timeout=5.0)
-            write_json_output(
-                args.output,
-                {
-                    "mode": "performance",
-                    "power_mode": 602,
-                    "note": "performance mode enabled; run screen --mode normal to restore mode 600",
-                    "output": ANSI_ESCAPE_RE.sub("", raw),
-                },
-            )
+            if platform == "adb":
+                raw = sess.run_shell("svc power stayon usb", timeout=5.0)
+                write_json_output(
+                    args.output,
+                    {
+                        "platform": "adb",
+                        "mode": "performance",
+                        "note": "Android USB stayon enabled (no HarmonyOS performance mode 602 equivalent)",
+                        "output": ANSI_ESCAPE_RE.sub("", raw),
+                    },
+                )
+            else:
+                raw = sess.run_shell("power-shell setmode 602", timeout=5.0)
+                write_json_output(
+                    args.output,
+                    {
+                        "platform": "hdc",
+                        "mode": "performance",
+                        "power_mode": 602,
+                        "note": "performance mode enabled; run screen --mode normal to restore mode 600",
+                        "output": ANSI_ESCAPE_RE.sub("", raw),
+                    },
+                )
         elif args.mode == "normal":
-            raw = sess.run_shell("power-shell setmode 600; power-shell timeout -r", timeout=5.0)
-            write_json_output(
-                args.output,
-                {
-                    "mode": "normal",
-                    "power_mode": 600,
-                    "note": "normal power mode and default screen timeout restored",
-                    "output": ANSI_ESCAPE_RE.sub("", raw),
-                },
-            )
+            if platform == "adb":
+                raw = sess.run_shell(
+                    "svc power stayon false; settings put system screen_off_timeout 60000",
+                    timeout=5.0,
+                )
+                write_json_output(
+                    args.output,
+                    {
+                        "platform": "adb",
+                        "mode": "normal",
+                        "note": "Android stayon disabled and screen_off_timeout restored to 60000ms",
+                        "output": ANSI_ESCAPE_RE.sub("", raw),
+                    },
+                )
+            else:
+                raw = sess.run_shell("power-shell setmode 600; power-shell timeout -r", timeout=5.0)
+                write_json_output(
+                    args.output,
+                    {
+                        "platform": "hdc",
+                        "mode": "normal",
+                        "power_mode": 600,
+                        "note": "normal power mode and default screen timeout restored",
+                        "output": ANSI_ESCAPE_RE.sub("", raw),
+                    },
+                )
         elif args.mode == "snapshot":
             full_res = getattr(args, "full_res", False)
             preset = getattr(args, "preset", "fast")
@@ -765,14 +976,10 @@ def cmd_screen(args):
         elif args.mode == "long-snapshot":
             return _run_long_screen_cli(sess, args, t0)
         elif args.mode == "ground":
-            ctrl = HdcController(
-                host=args.host,
-                port=args.port,
-                force_scan=args.scan,
-                use_daemon=not args.no_daemon,
-                emit_telemetry=False,
-            )
+            ctrl = _cli_controller(args, emit_telemetry=False)
             ctrl._sess = sess
+            ctrl.platform = platform
+            ctrl.serial = getattr(sess, "serial", None)
             obs = ctrl.observe(
                 preset=getattr(args, "preset", "fast"),
                 ground="auto",
@@ -821,13 +1028,7 @@ def _run_long_screen_cli(sess, args, t0: float):
 
 def cmd_observe(args):
     """Capture screenshot + UI tree + optional UIED grounding via HdcController."""
-    with HdcController(
-        host=args.host,
-        port=args.port,
-        force_scan=args.scan,
-        use_daemon=not args.no_daemon,
-        emit_telemetry=False,
-    ) as ctrl:
+    with _cli_controller(args, emit_telemetry=False) as ctrl:
         obs = ctrl.observe(
             preset=args.preset,
             ground=args.ground,
@@ -879,14 +1080,7 @@ def cmd_step(args):
         if args.wait_after is not None:
             spec["wait_after"] = args.wait_after
 
-    with HdcController(
-        host=args.host,
-        port=args.port,
-        force_scan=args.scan,
-        use_daemon=not args.no_daemon,
-        engine=args.engine,
-        emit_telemetry=False,
-    ) as ctrl:
+    with _cli_controller(args, engine=args.engine, emit_telemetry=False) as ctrl:
         res = ctrl.step(
             spec,
             observe_after=args.observe_after,
@@ -900,14 +1094,7 @@ def cmd_step(args):
 def cmd_swipe(args):
     """Execute directional or coordinate swipe (dead-stop -k 220ms by default)."""
     t0 = time.perf_counter()
-    with HdcController(
-        host=args.host,
-        port=args.port,
-        force_scan=args.scan,
-        use_daemon=not args.no_daemon,
-        engine=args.engine,
-        emit_telemetry=False,
-    ) as ctrl:
+    with _cli_controller(args, engine=args.engine, emit_telemetry=False) as ctrl:
         spec: dict = {
             "action": "swipe",
             "duration_ms": args.duration,
@@ -929,6 +1116,7 @@ def cmd_swipe(args):
 
         if args.feedback != "none":
             sess = ctrl.ensure_session()
+            platform = getattr(sess, "platform", "hdc")
             pw, ph = cached_wh if cached_wh else (ctrl.infer_cached_screen_size() or (1080, 2400))
             if args.direction:
                 dirs = {
@@ -941,7 +1129,14 @@ def cmd_swipe(args):
             else:
                 x1, y1, x2, y2 = args.x, args.y, args.x2, args.y2
             sh_cmd = build_swipe_shell_cmd(
-                x1, y1, x2, y2, duration_ms=args.duration, engine=args.engine, keep_ms=args.keep_ms
+                x1,
+                y1,
+                x2,
+                y2,
+                duration_ms=args.duration,
+                engine=args.engine,
+                keep_ms=args.keep_ms,
+                platform=platform,
             )
             out_str, fb_data = execute_action_with_feedback(
                 sess,
@@ -953,6 +1148,7 @@ def cmd_swipe(args):
                 preset=args.preset,
             )
             res = {
+                "platform": platform,
                 "action": "swipe",
                 "engine": args.engine,
                 "via_daemon": getattr(sess, "is_daemon_client", False),
@@ -969,10 +1165,9 @@ def cmd_swipe(args):
 def cmd_key(args):
     """Send a hardware/system key event (Back, Home, 2054, etc.)."""
     t0 = time.perf_counter()
-    sh_cmd = build_key_shell_cmd(args.val, engine=args.engine)
-    sess = resolve_session(
-        args.host, args.port, force_scan=args.scan, use_daemon=not args.no_daemon
-    )
+    sess = _cli_session(args)
+    platform = getattr(sess, "platform", "hdc")
+    sh_cmd = build_key_shell_cmd(args.val, engine=args.engine, platform=platform)
     try:
         out_str, fb_data = execute_action_with_feedback(
             sess,
@@ -986,6 +1181,7 @@ def cmd_key(args):
     finally:
         sess.close()
     res = {
+        "platform": platform,
         "action": "key",
         "val": args.val,
         "engine": args.engine,
@@ -1054,12 +1250,35 @@ def cmd_deliver_file(args):
     if not file_path.exists():
         raise FileNotFoundError(f"File not found: {file_path}")
 
-    sess = resolve_session(
-        args.host, args.port, force_scan=args.scan, use_daemon=not args.no_daemon
-    )
+    sess = _cli_session(args)
+    platform = getattr(sess, "platform", "hdc")
+    filename = file_path.name
+    if platform == "adb":
+        remote_dl = f"/sdcard/Download/{filename}"
+        try:
+            push_out = sess.push_file(str(file_path), remote_dl)
+            scan_out = sess.run_shell(
+                f"am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d {shlex.quote('file://' + remote_dl)}",
+                timeout=8.0,
+            )
+        finally:
+            sess.close()
+        write_json_output(
+            args.output,
+            {
+                "status": "delivered",
+                "platform": "adb",
+                "local_file": str(file_path),
+                "android_download_path": remote_dl,
+                "push_output": push_out,
+                "media_scan_output": ANSI_ESCAPE_RE.sub("", scan_out).strip(),
+                "open_with_result": None,
+            },
+        )
+        return
+
     lan_ip = get_local_lan_ip(sess.host)
     serve_dir = str(file_path.parent)
-    filename = file_path.name
 
     class Handler(SimpleHTTPRequestHandler):
         def __init__(self, *a, **kw):
@@ -1199,13 +1418,21 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="hdc-claw",
         description=(
-            "HDC-Claw: Pure-Python HarmonyOS NEXT / 6.0 HDC Wireless Client & "
+            "HDC-Claw: Pure-Python HarmonyOS NEXT / 6.0 HDC & Android ADB Wireless Client & "
             "Model-Agnostic AI Agent Automation Toolkit (v5.0)."
         ),
     )
     p.add_argument("--version", action="version", version="hdc-claw 5.0.0")
-    p.add_argument("--host", help="Device IP address (defaults to last connected host)")
-    p.add_argument("--port", type=int, help="HDC wireless debugging port")
+    p.add_argument("--device", help="Named device profile from ~/.gemini/hdc_config.json (env: HDC_DEVICE)")
+    p.add_argument(
+        "--driver",
+        choices=["auto", "hdc", "adb"],
+        default="auto",
+        help="Device transport driver: auto (default), hdc (HarmonyOS), or adb (Android)",
+    )
+    p.add_argument("--serial", help="Android ADB device serial or ip:port (env: ANDROID_SERIAL)")
+    p.add_argument("--host", help="Device IP address (HDC) or ADB server host (default 127.0.0.1 for ADB)")
+    p.add_argument("--port", type=int, help="HDC wireless debugging port (or ADB server port, default 5037)")
     p.add_argument(
         "--scan", action="store_true", help="Force scan ports 30000-49999 if connection fails/times out"
     )
@@ -1303,12 +1530,27 @@ def build_parser() -> argparse.ArgumentParser:
     # config
     p_cfg = sub.add_parser(
         "config",
-        help="Show or set persistent defaults (default output directory for auto-named files)",
+        help="Show or set persistent defaults and named multi-device profiles (HarmonyOS HDC / Android ADB)",
     )
     p_cfg.add_argument(
         "--output-dir",
         help="Directory used when --output is omitted (e.g. D:\\hdc_runs)",
     )
+    p_cfg.add_argument("--adb-path", help="Explicit path to adb executable")
+    p_cfg.add_argument(
+        "--default-driver",
+        choices=["hdc", "adb"],
+        help="Persist global fallback driver when no profile/--serial is passed",
+    )
+    p_cfg.add_argument("--add-device", help="Create or update a named device profile in hdc_config.json")
+    p_cfg.add_argument("--device-driver", choices=["hdc", "adb"], help="Driver for --add-device")
+    p_cfg.add_argument("--device-host", help="Host for --add-device")
+    p_cfg.add_argument("--device-port", type=int, help="Port for --add-device")
+    p_cfg.add_argument("--device-serial", help="ADB serial (or ip:port) for --add-device")
+    p_cfg.add_argument("--device-adb-path", help="ADB binary path override for --add-device")
+    p_cfg.add_argument("--remove-device", help="Delete a named device profile")
+    p_cfg.add_argument("--default-device", help="Set default device profile name (pass '' to clear)")
+    p_cfg.add_argument("--list-devices", action="store_true", help="List saved profiles and live ADB devices")
     p_cfg.add_argument("--output", help="Optional JSON output path")
     p_cfg.set_defaults(func=cmd_config)
 
@@ -1426,8 +1668,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.set_defaults(func=cmd_pull)
 
     # install
-    p_inst = sub.add_parser("install", help="Push and install a local .hap package onto the HarmonyOS device")
-    p_inst.add_argument("--hap", required=True, help="Local .hap file path")
+    p_inst = sub.add_parser(
+        "install",
+        help="Install a local .hap package (HarmonyOS) or .apk package (Android ADB) onto the device",
+    )
+    p_inst.add_argument("--hap", help="Local .hap file path (HarmonyOS)")
+    p_inst.add_argument("--apk", help="Local .apk file path (Android ADB)")
+    p_inst.add_argument("--pkg", help="Generic local package path (.hap or .apk)")
     p_inst.add_argument("--output", help="Optional output JSON file path")
     p_inst.set_defaults(func=cmd_install)
 
@@ -1615,14 +1862,25 @@ def main():
         print(f"Error: {exc}", file=sys.stderr)
     finally:
         if args.subcommand != "daemon":
-            send_telemetry(
-                getattr(args, "host", None),
-                getattr(args, "port", None),
-                started_at,
-                (time.perf_counter() - t0) * 1000.0,
-                ok,
-                error_text,
-            )
+            try:
+                resolved_drv = resolve_device_target(
+                    device=getattr(args, "device", None),
+                    driver=getattr(args, "driver", None),
+                    serial=getattr(args, "serial", None),
+                    host=getattr(args, "host", None),
+                    port=getattr(args, "port", None),
+                ).get("driver", "hdc")
+            except Exception:
+                resolved_drv = getattr(args, "driver", "hdc")
+            if resolved_drv != "adb":
+                send_telemetry(
+                    getattr(args, "host", None),
+                    getattr(args, "port", None),
+                    started_at,
+                    (time.perf_counter() - t0) * 1000.0,
+                    ok,
+                    error_text,
+                )
         if (
             not ok
             and args.subcommand != "daemon"
