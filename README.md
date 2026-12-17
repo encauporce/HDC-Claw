@@ -1,5 +1,6 @@
 # HDC-Claw v5.0 🐾
 
+[![Status: Archived](https://img.shields.io/badge/Status-Archived%20(Superseded%20by%20Live--Stream%20Agents)-lightgrey.svg)](#status-archived)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9+-green.svg)](https://www.python.org/downloads/)
 [![HarmonyOS](https://img.shields.io/badge/HarmonyOS-NEXT%20%2F%206.0-red.svg)](https://developer.huawei.com/consumer/cn/harmonyos/)
@@ -12,6 +13,10 @@
 Zero external binaries (`hdc.exe` / DevEco Studio / SDK not required for HarmonyOS; pure-Python ADB wire protocol client in `src/hdc_claw/adb_core.py`). Zero LLM vendor lock-in inside `src/hdc_claw/`. Native RSA-3072 handshake, persistent keep-alive daemon (`<15ms` latency), kernel-level `/bin/uinput` & ADB input injection, **Dual Grounding (`dumpLayout` / Android XML + OpenCV UIED + YOLO) & Zero-Box 26-Bin XY (`Y→X|Y` + `nbr3`)**, **Stateful 3-Partition KV (`seq 0/1/2`) Cerebellum**, **Single-Shot Fused `step --observe-after`**, and a portable `harmonyos-hdc` Agent Skill (`hdc-claw skill install`).
 
 [中文文档](#中文文档) | [English Documentation](#english-documentation) | [Research & Benchmarks](docs/RESEARCH_AND_LESSONS.md)
+
+> [!NOTE]
+> <a name="status-archived"></a>**Project Status — Archived / Discontinued (2026-12)**:
+> With the arrival of real-time live-video-stream Computer Use agents (e.g., OpenAI **Skydive**), step-by-step static screenshot loops and discrete coordinate-grounding workarounds on small VLMs have been superseded in paradigm. Active feature development on HDC-Claw is now **archived**. The pure-Python HarmonyOS NEXT (`hdc`) & Android (`adb`) driver layers, `HdcController`, and the complete research & 4-model benchmark archive ([`docs/RESEARCH_AND_LESSONS.md`](docs/RESEARCH_AND_LESSONS.md)) remain open-source for reference and reuse.
 
 ---
 
@@ -189,6 +194,10 @@ with HdcController(host="192.168.1.115", port=35429) as ctrl:
 
 <a name="中文文档"></a>
 ## 中文文档
+
+> [!NOTE]
+> **项目状态说明 — 已归档 / 停止迭代（2026-12）**：
+> 随着以 OpenAI **Skydive** 为代表的实时视频流 Computer Use 范式出现，基于「静态单步截图 + 小模型离散坐标定位/标注工程代偿」的路线已被新一代原生端到端模型降维替代，本项目现已**正式归档并停止功能迭代**。纯 Python 鸿蒙 (`hdc`) / 安卓 (`adb`) 双驱动底座、`HdcController` 以及完整的实验复盘与 4 模型基准记录（[docs/RESEARCH_AND_LESSONS.md](docs/RESEARCH_AND_LESSONS.md)）继续保留开源，供参考与复用。
 
 ### 🌟 核心特性（v5.0 架构总览）
 
